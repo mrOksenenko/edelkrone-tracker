@@ -1,0 +1,720 @@
+"""edelkrone Tracker: the window."""
+from __future__ import annotations
+
+import logging
+import sys
+import threading
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PySide6.QtCore import QLocale, QObject, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QMainWindow, QMessageBox, QScrollArea, QSlider, QStackedWidget, QVBoxLayout, QWidget,
+)
+
+import theme
+from engine import vision
+from engine.rig import Rig
+from engine.settings import Settings
+from engine.tracking import Tracker
+
+LOG = Path.home() / "Library/Logs/edelkrone Tracker.log"
+STATE_TEXT = {"tracking": "Tracking", "following": "Following", "searching": "Searching",
+              "lost": "Target lost", "idle": "Idle"}
+STATE_COLOUR = {"tracking": theme.GREEN, "following": theme.AMBER, "searching": theme.AMBER,
+                "lost": theme.RED, "idle": theme.MUTED_FG}
+FRAMING = (("Left third", 1 / 3), ("Center", 0.5), ("Right third", 2 / 3))
+
+
+class Bridge(QObject):
+    """Carries messages from worker threads into the window."""
+    rig = Signal(str, object)
+    frame = Signal(object, object, object, float)   # image, boxes, view, fps
+    camera_error = Signal(str)
+    camera_access = Signal(bool)
+
+
+class CameraThread(threading.Thread):
+    def __init__(self, index, settings, tracker, rig, bridge):
+        super().__init__(daemon=True)
+        self.index, self.s, self.tracker, self.rig, self.bridge = index, settings, tracker, rig, bridge
+        self.running = True
+        self.pending = False        # a frame is waiting for the window: do not queue more
+
+    def run(self):
+        try:
+            self._loop()
+        except Exception as e:
+            logging.exception("camera thread")
+            self.bridge.camera_error.emit(f"Camera error: {type(e).__name__}: {e}")
+
+    def _loop(self):
+        cap = cv2.VideoCapture(self.index, cv2.CAP_AVFOUNDATION)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if not cap.isOpened():
+            self.bridge.camera_error.emit(
+                "The camera did not open. Check access: System Settings → Privacy & Security → Camera.")
+            return
+        detectors = {}
+        previous, changed, fps_t, frames, fps = None, time.time(), time.time(), 0, 0.0
+        failures = 0
+        while self.running:
+            ok, image = cap.read()
+            if not ok:
+                failures += 1
+                if failures > 50:
+                    self.bridge.camera_error.emit("The camera stopped sending a picture.")
+                    break
+                time.sleep(0.05)
+                continue
+            failures = 0
+            now = time.time()
+            thumb = image[::16, ::16]
+            if previous is None or previous.shape != thumb.shape or (thumb != previous).any():
+                changed = now
+            previous = thumb.copy()
+            mode = self.s.mode
+            if mode not in detectors:
+                try:
+                    detectors[mode] = vision.PersonDetector() if mode == "person" else vision.FaceDetector()
+                except Exception as e:
+                    self.bridge.camera_error.emit(f"The detector failed to start: {e}")
+                    break
+            boxes = detectors[mode](image)
+            h, w = image.shape[:2]
+            command, view = self.tracker.update(boxes, w, h, now, self.rig.armed, fresh=now - changed < 0.5)
+            self.rig.set_command(command)
+            frames += 1
+            if now - fps_t >= 1.0:
+                fps, frames, fps_t = frames / (now - fps_t), 0, now
+            if not self.pending:
+                self.pending = True
+                self.bridge.frame.emit(image, boxes, view, fps)
+        cap.release()
+
+
+class Preview(QWidget):
+    """The picture with boxes, thirds and the spot the person is kept on."""
+    aim = Signal(float, float)       # normalised
+    pick = Signal(float, float)      # frame pixels
+
+    def __init__(self, settings):
+        super().__init__()
+        self.s = settings
+        self.image = self.view = None
+        self.boxes = []
+        self.armed = False
+        self.message = "Choose a camera"
+        self.setMinimumSize(640, 360)
+        self.setCursor(Qt.CrossCursor)
+
+    def show_frame(self, image, boxes, view):
+        h, w = image.shape[:2]
+        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        self.image = QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
+        self.boxes, self.view, self.message = boxes, view, ""
+        self.update()
+
+    def _rect(self):
+        iw, ih = (self.image.width(), self.image.height()) if self.image else (16, 9)
+        k = min(self.width() / iw, self.height() / ih)
+        return QRectF((self.width() - iw * k) / 2, (self.height() - ih * k) / 2, iw * k, ih * k)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        card = QPainterPath()
+        card.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+        p.fillPath(card, QColor(theme.CARD))
+        p.setPen(QPen(QColor(theme.BORDER), 1))
+        p.drawPath(card)
+        p.setClipPath(card)
+        r = self._rect()
+        if self.image:
+            p.drawImage(r, self.image)
+        k = r.width() / (self.image.width() if self.image else 16)
+
+        p.setPen(QPen(QColor(255, 255, 255, 60), 1, Qt.DashLine))
+        for f in (1 / 3, 2 / 3):
+            p.drawLine(QPointF(r.x() + r.width() * f, r.top()), QPointF(r.x() + r.width() * f, r.bottom()))
+            p.drawLine(QPointF(r.left(), r.y() + r.height() * f), QPointF(r.right(), r.y() + r.height() * f))
+
+        chosen = self.view.box if self.view else None
+        for b in self.boxes:
+            mine = chosen is not None and tuple(b) == tuple(chosen)
+            colour = QColor(theme.GREEN if self.armed else theme.FG) if mine else QColor(255, 255, 255, 90)
+            p.setPen(QPen(colour, 2 if mine else 1))
+            p.drawRoundedRect(QRectF(r.x() + b[0] * k, r.y() + b[1] * k, b[2] * k, b[3] * k), 6, 6)
+        if self.view and self.view.point:
+            p.setBrush(QColor(theme.AMBER))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(QPointF(r.x() + self.view.point[0] * k, r.y() + self.view.point[1] * k), 5, 5)
+
+        c = QPointF(r.x() + r.width() * self.s.target_x, r.y() + r.height() * self.s.target_y)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(theme.BLUE), 2))
+        p.drawEllipse(c, 16, 16)
+        p.drawLine(c + QPointF(-26, 0), c + QPointF(-8, 0))
+        p.drawLine(c + QPointF(8, 0), c + QPointF(26, 0))
+        p.drawLine(c + QPointF(0, -26), c + QPointF(0, -8))
+        p.drawLine(c + QPointF(0, 8), c + QPointF(0, 26))
+
+        if self.message:
+            p.setPen(QColor(theme.MUTED_FG))
+            p.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self.message)
+
+    def mousePressEvent(self, event):
+        r = self._rect()
+        if not r.contains(event.position()):
+            return
+        x = (event.position().x() - r.x()) / r.width()
+        y = (event.position().y() - r.y()) / r.height()
+        if event.button() == Qt.RightButton and self.image:
+            self.pick.emit(x * self.image.width(), y * self.image.height())
+        elif event.button() == Qt.LeftButton:
+            self.aim.emit(x, y)
+
+
+class Window(QMainWindow):
+    def __init__(self, settings: Settings, live: bool = True):
+        super().__init__()
+        self.s = settings
+        self.live = live
+        self.bridge = Bridge()
+        self.rig = Rig(settings, emit=lambda kind, data=None: self.bridge.rig.emit(kind, data))
+        self.tracker = Tracker(settings)
+        self.camera = None
+        self.units = []
+        self.info = None
+        self.sliders = {}
+
+        self.setWindowTitle("edelkrone Tracker")
+        self.resize(1360, 860)
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QHBoxLayout(root)
+        layout.setContentsMargins(16, 14, 16, 8)
+        layout.setSpacing(16)
+
+        # left: header, picture, framing, start / stop
+        left = QVBoxLayout()
+        left.setSpacing(12)
+        layout.addLayout(left, 1)
+        header = QHBoxLayout()
+        header.addWidget(theme.label("edelkrone Tracker", "title"))
+        header.addStretch(1)
+        self.device_badge = theme.label("Not connected", "badge")
+        self.state_badge = theme.label("Idle", "badge")
+        self.fps_badge = theme.label("– fps", "badge")
+        for badge in (self.device_badge, self.state_badge, self.fps_badge):
+            header.addWidget(badge)
+        left.addLayout(header)
+
+        self.preview = Preview(settings)
+        self.preview.aim.connect(self.set_target)
+        self.preview.pick.connect(self.tracker.pick)
+        left.addWidget(self.preview, 1)
+
+        self.framing = theme.Segmented([f"{name}  ({i + 1})" for i, (name, _) in enumerate(FRAMING)])
+        self.framing.chosen.connect(self.frame_subject)
+        left.addWidget(self.framing)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(12)
+        self.arm_button = theme.button("Start tracking  (T)", "primary", self.toggle_arm)
+        self.arm_button.setMinimumHeight(48)
+        stop = theme.button("Stop  (Space)", "destructive", self.stop_all)
+        stop.setMinimumHeight(48)
+        buttons.addWidget(self.arm_button, 2)
+        buttons.addWidget(stop, 1)
+        left.addLayout(buttons)
+
+        # right: tabs
+        side = QWidget()
+        side.setFixedWidth(440)
+        right = QVBoxLayout(side)
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(12)
+        layout.addWidget(side)
+        self.tabs = theme.Segmented(["Devices", "Tracking", "Motion", "Slider", "Focus"])
+        right.addWidget(self.tabs)
+        self.pages = QStackedWidget()
+        right.addWidget(self.pages, 1)
+        for build in (self._devices_tab, self._tracking_tab, self._motion_tab, self._slider_tab, self._focus_tab):
+            area = QScrollArea()
+            area.setWidgetResizable(True)
+            area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            area.setFocusPolicy(Qt.NoFocus)
+            area.setWidget(build())
+            self.pages.addWidget(area)
+        self.tabs.chosen.connect(self.show_tab)
+        self.show_tab(0)
+
+        for keys, slot in (("Space", self.stop_all), ("Esc", self.stop_all),
+                           ("T", self.toggle_arm), ("Е", self.toggle_arm),      # second: Russian layout
+                           ("1", lambda: self.frame_subject(0)), ("2", lambda: self.frame_subject(1)),
+                           ("3", lambda: self.frame_subject(2))):
+            QShortcut(QKeySequence(keys), self).activated.connect(slot)
+
+        self.bridge.rig.connect(self.on_rig)
+        self.bridge.frame.connect(self.on_frame)
+        self.bridge.camera_error.connect(self.on_camera_error)
+        self.bridge.camera_access.connect(self.on_camera_access)
+        self.apply_connected(None)
+        self.set_target(self.s.target_x, self.s.target_y)
+        if live:
+            self.rig.start()
+            QTimer.singleShot(300, lambda: vision.request_camera_access(self.bridge.camera_access.emit))
+            QTimer.singleShot(600, self.rig.scan)
+            self.autosave = QTimer(self)
+            self.autosave.timeout.connect(self.s.save)
+            self.autosave.start(5000)
+
+    # ---- tabs --------------------------------------------------------------
+
+    def show_tab(self, index):
+        self.tabs.select(index)
+        self.pages.setCurrentIndex(index)
+
+    @staticmethod
+    def _page(*widgets):
+        page = QWidget()
+        box = QVBoxLayout(page)
+        box.setContentsMargins(0, 0, 4, 0)
+        box.setSpacing(12)
+        for w in widgets:
+            box.addWidget(w)
+        box.addStretch(1)
+        return page
+
+    def _devices_tab(self):
+        devices = theme.Card("Nearby devices", "Tick a head and, if you want, modules to group with it. "
+                                               "A head on its own is fine too.")
+        self.unit_list = QListWidget()
+        self.unit_list.setFocusPolicy(Qt.NoFocus)
+        self.unit_list.setMinimumHeight(150)
+        devices.add(self.unit_list)
+        self.scan_button = theme.button("Scan", on_click=self.rig.scan)
+        self.connect_button = theme.button("Connect", "primary", self.connect_selected)
+        self.disconnect_button = theme.button("Disconnect", on_click=self.rig.disconnect)
+        devices.row(self.scan_button, self.connect_button, self.disconnect_button)
+        self.group_label = devices.add(theme.label(wrap=True))
+        devices.add(theme.label("A head and slider group cannot be split from software: it lasts while the "
+                                "modules stay switched on.", "muted", wrap=True))
+
+        camera = theme.Card("Camera", "It must sit on the head and move with it.")
+        self.camera_box = QComboBox()
+        self.camera_box.activated.connect(lambda _: self.open_camera())
+        camera.add(self.camera_box)
+        camera.add(theme.button("Refresh camera list", on_click=self.refresh_cameras))
+        return self._page(devices, camera)
+
+    def _tracking_tab(self):
+        what = theme.Card("Subject")
+        self.mode_box = QComboBox()
+        self.mode_box.addItem("Whole person (farther, from any side)", "person")
+        self.mode_box.addItem("Face", "face")
+        self.mode_box.setCurrentIndex(self.mode_box.findData(self.s.mode))
+        self.mode_box.currentIndexChanged.connect(self.change_mode)
+        what.add(self.mode_box)
+        what.add(theme.label("Point on the body to hold", "muted"))
+        self.body_box = QComboBox()
+        for text, value in (("Head", 0.1), ("Shoulders", 0.22), ("Chest", 0.28), ("Body center", 0.5)):
+            self.body_box.addItem(text, value)
+        self.body_box.setCurrentIndex(max(0, self.body_box.findData(self.s.body_point)))
+        self.body_box.currentIndexChanged.connect(
+            lambda _: setattr(self.s, "body_point", self.body_box.currentData()))
+        what.add(self.body_box)
+        what.add(theme.label("Several people: right-click (two fingers) the one to follow.", "muted", wrap=True))
+
+        where = theme.Card("Position in frame", "Pick a spot here or click the picture.")
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        xs, ys = (1 / 3, 0.5, 2 / 3), (1 / 3, 0.5, 2 / 3)
+        names = (("↖", "↑", "↗"), ("←", "Center", "→"), ("↙", "↓", "↘"))
+        for row, y in enumerate(ys):
+            for col, x in enumerate(xs):
+                grid.addWidget(theme.button(names[row][col], on_click=lambda x=x, y=y: self.set_target(x, y)),
+                               row, col)
+        where.body.addLayout(grid)
+        self.target_label = where.add(theme.label(role="muted"))
+
+        lost = theme.Card("When the subject is lost")
+        lost.add(self.check("Search left and right", "search_enabled"))
+        lost.add(self.slider("Keep turning after it for, s", "follow_time", 0, 6, 0.5))
+        lost.add(self.slider("Search speed", "search_speed", 0.05, 0.6, 0.05))
+        lost.add(self.slider("Search for, s", "search_time", 5, 120, 5))
+        return self._page(what, where, lost)
+
+    def _motion_tab(self):
+        presets = theme.Card("Preset")
+        presets.row(*[theme.button(text, on_click=lambda v=values: self.preset(*v)) for text, values in (
+            ("Smooth", (0.3, 0.7, 0.45, 0.08)), ("Normal", (0.5, 1.0, 0.15, 0.06)),
+            ("Fast", (1.0, 1.6, 0.05, 0.05)))])
+
+        feel = theme.Card("Response")
+        for text, key, lo, hi, step, tip in (
+            ("Top speed", "max_speed", 0.05, 1.0, 0.05, "Upper limit of the turning speed."),
+            ("Reaction", "response", 0.2, 3.0, 0.1, "How sharply it answers an offset."),
+            ("Smoothness", "smoothness", 0.0, 0.8, 0.05, "Higher: softer start and stop, but later."),
+            ("Damping", "damping", 0.0, 0.5, 0.01, "Raise it if the head overshoots."),
+            ("Dead zone", "deadzone", 0.0, 0.25, 0.01, "Small offsets to ignore."),
+            ("Minimum speed", "min_speed", 0.0, 0.3, 0.01, "If the motor does not start at low speed."),
+        ):
+            w = feel.add(self.slider(text, key, lo, hi, step))
+            w.setToolTip(tip)
+
+        limits = theme.Card("Travel limits", "Measured from where tracking was switched on.")
+        limits.add(self.slider("Pan, degrees", "pan_range", 10, 170, 5))
+        limits.add(self.slider("Tilt, degrees", "tilt_range", 5, 60, 5))
+        limits.add(self.check("Invert pan", "invert_pan"))
+        limits.add(self.check("Invert tilt", "invert_tilt"))
+        return self._page(presets, feel, limits)
+
+    def _slider_tab(self):
+        follow = theme.Card("Follow distance")
+        follow.add(self.check("Drive the slider to keep the distance", "slide_follow"))
+        follow.add(theme.button("Remember the current distance", on_click=self.tracker.reset_distance))
+        follow.add(self.slider("Slider speed", "slide_speed", 0.05, 1.0, 0.05))
+        follow.add(self.slider("React to a size change of", "slide_deadzone", 0.03, 0.3, 0.01))
+        follow.add(self.check("Invert direction", "invert_slide"))
+
+        rail = theme.Card("Rail", "The slider cannot tell where the rail ends. Hold a button until the carriage "
+                                  "reaches an end, then mark it. A 2 cm margin is added. Measure again after "
+                                  "the module has been switched off.")
+        self.rail_label = rail.add(theme.label("Position: –"))
+        holds = []
+        for text, direction in (("Hold: toward subject", -1), ("Hold: away", 1)):
+            b = theme.button(text)
+            b.pressed.connect(lambda d=direction: self.rig.jog(d))
+            b.released.connect(lambda: self.rig.jog(0))
+            holds.append(b)
+        rail.row(*holds)
+        rail.row(theme.button("Mark near end", on_click=lambda: self.rig.mark_end("toward")),
+                 theme.button("Mark far end", on_click=lambda: self.rig.mark_end("away")))
+        rail.add(theme.button("Move to the middle", on_click=self.slide_middle))
+        self.slider_page = self._page(follow, rail)
+        return self.slider_page
+
+    def _focus_tab(self):
+        self.focus_group = theme.Card("Focus motor")
+        self.focus_group.add(theme.button("Learn the lens (sweeps end to end)", on_click=self.focus_setup))
+        self.focus_value = QDoubleSpinBox()
+        self.focus_value.setLocale(QLocale(QLocale.English))
+        self.focus_value.setDecimals(0)
+        self.focus_value.setRange(0, 100)
+        self.focus_value.setSuffix(" %")
+        self.focus_value.setButtonSymbols(QDoubleSpinBox.NoButtons)
+        self.focus_group.row(self.focus_value, theme.button(
+            "Move focus", "primary", lambda: self.rig.focus_to(self.focus_value.value())))
+
+        self.laser_group = theme.Card("Laser", "Uses an internal SDK command, not officially supported. "
+                                               "Distance cannot be read. Do not point it at eyes.")
+        self.laser_button = self.laser_group.add(theme.button("Turn on for 10 seconds", on_click=self.laser))
+        return self._page(self.focus_group, self.laser_group)
+
+    # ---- small controls ----------------------------------------------------
+
+    def check(self, text, key):
+        row = theme.SwitchRow(text, getattr(self.s, key))
+        row.toggled.connect(lambda on: setattr(self.s, key, on))
+        return row
+
+    def slider(self, text, key, lo, hi, step):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(4)
+        head = QHBoxLayout()
+        number = theme.label(role="muted")
+        head.addWidget(theme.label(text))
+        head.addStretch(1)
+        head.addWidget(number)
+        s = QSlider(Qt.Horizontal)
+        s.setRange(0, round((hi - lo) / step))
+        s.setFocusPolicy(Qt.NoFocus)
+        s.setCursor(Qt.PointingHandCursor)
+        digits = 0 if step >= 1 else 1 if step >= 0.1 else 2
+
+        def moved(n):
+            value = round(lo + n * step, 3)
+            setattr(self.s, key, value)
+            number.setText(f"{value:.{digits}f}")
+
+        s.setValue(round((getattr(self.s, key) - lo) / step))
+        number.setText(f"{getattr(self.s, key):.{digits}f}")
+        s.valueChanged.connect(moved)
+        v.addLayout(head)
+        v.addWidget(s)
+        self.sliders[key] = (s, lo, step)
+        return w
+
+    def preset(self, max_speed, response, smoothness, deadzone):
+        for key, value in (("max_speed", max_speed), ("response", response),
+                           ("smoothness", smoothness), ("deadzone", deadzone)):
+            s, lo, step = self.sliders[key]
+            s.setValue(round((value - lo) / step))
+
+    # ---- actions -----------------------------------------------------------
+
+    def frame_subject(self, index):
+        """Left third / center / right third. Thirds keep the current height."""
+        x = FRAMING[index][1]
+        self.set_target(x, 0.5 if index == 1 else self.s.target_y)
+
+    def set_target(self, x, y):
+        self.s.target_x, self.s.target_y = min(0.9, max(0.1, x)), min(0.9, max(0.1, y))
+        tx, ty = self.s.target_x, self.s.target_y
+        near = lambda a, b: abs(a - b) < 0.02
+        self.framing.select(0 if near(tx, 1 / 3) else 2 if near(tx, 2 / 3)
+                            else 1 if near(tx, 0.5) and near(ty, 0.5) else -1)
+        if hasattr(self, "target_label"):
+            self.target_label.setText(f"Now: {tx:.0%} across, {ty:.0%} down")
+        self.preview.update()
+
+    def change_mode(self, _):
+        self.stop_all()
+        self.s.mode = self.mode_box.currentData()
+        self.tracker.reset()
+
+    def refresh_cameras(self):
+        try:
+            cameras = vision.list_cameras()
+        except Exception as e:
+            self.on_camera_error(f"The camera list is not available: {e}")
+            return
+        current = self.camera_box.currentData()
+        wanted = current["id"] if current else self.s.camera_id
+        self.camera_box.clear()
+        for c in cameras:
+            self.camera_box.addItem(c["name"], c)
+        ids = [c["id"] for c in cameras]
+        if wanted in ids:
+            self.camera_box.setCurrentIndex(ids.index(wanted))
+        else:
+            phone = next((i for i, c in enumerate(cameras) if "iPhone" in c["name"]), 0)
+            self.camera_box.setCurrentIndex(phone)
+        self.open_camera()
+
+    def open_camera(self):
+        camera = self.camera_box.currentData()
+        if camera is None:
+            return
+        self.stop_all()
+        if self.camera:
+            self.camera.running = False
+            self.camera.join(timeout=3.0)
+        self.s.camera_id = camera["id"]
+        self.tracker.reset()
+        self.preview.image, self.preview.boxes, self.preview.view = None, [], None
+        self.preview.message = "Opening the camera…"
+        self.preview.update()
+        self.camera = CameraThread(camera["index"], self.s, self.tracker, self.rig, self.bridge)
+        self.camera.start()
+
+    def connect_selected(self):
+        chosen = [self.unit_list.item(i).data(Qt.UserRole) for i in range(self.unit_list.count())
+                  if self.unit_list.item(i).checkState() == Qt.Checked]
+        heads = [u for u in chosen if u["head"]]
+        if len(heads) > 1:
+            self.say("Tick one head only.")
+            return
+        if not chosen:
+            self.say("Tick at least one device.")
+            return
+        main = heads[0] if heads else chosen[0]
+        modules = [u["mac"] for u in chosen if u is not main]
+        self.s.head_mac, self.s.module_macs = main["mac"], modules
+        self.say(f"Connecting to {main['name']}…")
+        self.rig.connect(main["mac"], modules)
+
+    def toggle_arm(self):
+        if self.rig.armed:
+            self.stop_all()
+        elif self.camera is None or self.preview.image is None:
+            self.say("No picture from the camera: tracking stays off.")
+        else:
+            self.tracker.reset_distance()
+            self.rig.arm()
+
+    def stop_all(self):
+        self.rig.stop()
+
+    def slide_middle(self):
+        window = self.rig.slide_window()
+        if window is None:
+            self.say("The slider is not connected.")
+            return
+        middle = (window[0] + window[1]) / 2
+        if self.confirm(f"The slider will drive to the middle of its range ({middle:.1f} cm). Is the path clear?"):
+            self.rig.slide_to(middle)
+
+    def focus_setup(self):
+        if self.confirm("The motor will sweep the lens from end to end (10–25 seconds). Start?"):
+            self.rig.focus_setup()
+
+    def laser(self):
+        if self.confirm("The laser will be on for 10 seconds. Is it pointed away from people and mirrors?"):
+            self.rig.laser()
+
+    def confirm(self, text):
+        return QMessageBox.question(self, "edelkrone Tracker", text) == QMessageBox.Yes
+
+    def say(self, text):
+        self.statusBar().showMessage(text, 9000)
+
+    # ---- messages from the workers ----------------------------------------
+
+    def badge(self, widget, text, colour):
+        widget.setText(f'<span style="color:{colour}">●</span>&nbsp; {text}')
+
+    def on_frame(self, image, boxes, view, fps):
+        if self.camera:
+            self.camera.pending = False
+        self.preview.armed = self.rig.armed
+        self.preview.show_frame(image, boxes, view)
+        if self.rig.armed:
+            self.badge(self.state_badge, STATE_TEXT.get(view.state, view.state),
+                       STATE_COLOUR.get(view.state, theme.MUTED_FG))
+        else:
+            self.badge(self.state_badge, "Tracking off", theme.MUTED_FG)
+        self.fps_badge.setText(f"{fps:.0f} fps")
+
+    def on_camera_access(self, granted):
+        logging.info("camera access: %s", granted)
+        if granted:
+            self.refresh_cameras()
+        else:
+            self.on_camera_error("No camera access. Allow it in System Settings → Privacy & Security → "
+                                 "Camera → edelkrone Tracker, then restart the app.")
+
+    def on_camera_error(self, text):
+        logging.error("camera: %s", text)
+        self.stop_all()
+        self.preview.image, self.preview.boxes, self.preview.view = None, [], None
+        self.preview.message = text
+        self.preview.update()
+
+    def on_rig(self, kind, data):
+        if kind in ("error", "connected", "disconnected", "armed", "units"):
+            logging.info("rig %s: %s", kind, data)
+        if kind == "units":
+            self.show_units(data)
+        elif kind == "connected":
+            self.apply_connected(data)
+            self.say(f"Connected: {data['name']}")
+        elif kind == "disconnected":
+            self.apply_connected(None)
+        elif kind == "armed":
+            self.arm_button.setText("Pause tracking  (T)" if data else "Start tracking  (T)")
+            self.preview.armed = data
+        elif kind == "status":
+            if data["slide"] is not None:
+                window = data["window"]
+                edges = f"  ·  range {window[0]:.1f} … {window[1]:.1f}" if window else ""
+                self.rail_label.setText(f"Position: {data['slide']:.1f} cm{edges}")
+        elif kind == "limits":
+            self.say(f"Slider limits: {data[0]} … {data[1]} cm")
+        elif kind == "focus":
+            self.focus_value.setValue(data)
+            self.say(f"Focus: {data:.0f} %")
+        elif kind == "laser":
+            self.say("Laser on" if data else "Laser off")
+        elif kind == "busy":
+            busy = bool(data)
+            self.scan_button.setEnabled(not busy)
+            self.connect_button.setEnabled(not busy)
+            self.scan_button.setText("Scanning…" if data == "scan" else "Scan")
+        elif kind == "error":
+            text = str(data)
+            if "could not start the scan" in text:
+                text = ("Bluetooth is not answering. Allow access in the macOS dialog (or System Settings → "
+                        "Privacy & Security → Bluetooth), then press Scan.")
+            self.say(text)
+            self.group_label.setText(text)
+
+    def show_units(self, units):
+        self.unit_list.clear()
+        wanted = {self.s.head_mac, *self.s.module_macs}
+        for u in sorted(units, key=lambda u: not u["head"]):
+            signal = "" if u["signal"] is None else f" · {u['signal']} dBm"
+            group = f" · {u['layout']}" if u["layout"] not in ("", "none") else ""
+            kind = "Head" if u["head"] else "Module"
+            item = QListWidgetItem(f"{u['name']}\n{kind}{signal}{group} · {u['mac']}")
+            item.setData(Qt.UserRole, u)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if u["mac"] in wanted else Qt.Unchecked)
+            self.unit_list.addItem(item)
+        if not units:
+            self.say("No devices found. Switch them on and close the edelkrone app on your phone.")
+
+    def apply_connected(self, info):
+        self.info = info
+        axes = info["axes"] if info else []
+        if info:
+            modules = ", ".join(info["modules"]) or "no modules"
+            self.group_label.setText(f"<b>{info['name']}</b> · {modules}<br>Axes: {', '.join(axes)}")
+            self.badge(self.device_badge, info["name"] + (" + slider" if "slide" in axes else ""), theme.GREEN)
+        else:
+            self.group_label.setText("Nothing is connected.")
+            self.badge(self.device_badge, "Not connected", theme.MUTED_FG)
+        self.disconnect_button.setEnabled(bool(info))
+        self.slider_page.setEnabled("slide" in axes)
+        self.focus_group.setEnabled(bool(info and info["focus"]))
+        self.laser_group.setEnabled(bool(info and info["laser"]))
+
+    def closeEvent(self, event):
+        self.stop_all()
+        if self.camera:
+            self.camera.running = False
+            self.camera.join(timeout=3.0)
+        if self.live:
+            self.rig.close()
+            self.s.save()
+        event.accept()
+
+
+def selftest():
+    """Checks that everything the app needs is inside the bundle. No camera, no Bluetooth."""
+    import bleak  # noqa: F401
+    import edelkrone
+    from edelkrone.protocol._generated.head_module import LibHeadModuleMk2TargetLearnArgument  # noqa: F401
+    if sys.platform == "darwin":
+        import bleak.backends.corebluetooth.client  # noqa: F401
+        import bleak.backends.corebluetooth.scanner  # noqa: F401
+    blank = np.zeros((720, 1280, 3), np.uint8)
+    print("sdk", edelkrone.__version__)
+    print("cameras", [c["name"] for c in vision.list_cameras()])
+    print("person detector", vision.PersonDetector()(blank))
+    face = vision.FaceDetector()
+    assert not face.front.empty() and not face.profile.empty(), "face data missing"
+    print("face detector", face(blank))
+    print("OK")
+
+
+def main():
+    if "--selftest" in sys.argv:
+        selftest()
+        return
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=LOG, level=logging.INFO, format="%(asctime)s %(message)s")
+    sys.excepthook = lambda *e: logging.error("unhandled", exc_info=e)
+    app = QApplication(sys.argv)
+    app.setApplicationName("edelkrone Tracker")
+    theme.apply(app)
+    window = Window(Settings.load())
+    window.show()
+    window.raise_()
+    code = app.exec()
+    window.rig.stop()
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

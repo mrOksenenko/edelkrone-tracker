@@ -1,0 +1,396 @@
+"""The edelkrone equipment: one thread owns it, the window only asks.
+
+Safety built in:
+  * nothing is driven by tracking unless armed
+  * a command older than 0.5 s counts as zero (frozen camera or window)
+  * pan/tilt stay inside a range around where tracking was switched on
+  * the slider slows and stops at its limits
+  * stop() works at any moment, also while a long job is running
+"""
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from contextlib import suppress
+
+from .settings import Settings
+from .tracking import Command
+
+PERIOD = 0.1
+JOG_SPEED = 0.25
+JOG_MAX_SECONDS = 60.0
+LASER_SECONDS = 10.0
+RAIL_MARGIN = 2.0
+
+
+def wrap(deg: float) -> float:
+    return (deg + 180.0) % 360.0 - 180.0
+
+
+def is_head(name: str) -> bool:
+    return name.startswith(("Head", "Pan", "Gimbal"))
+
+
+class Rig:
+    def __init__(self, settings: Settings, emit=lambda kind, data=None: None, sdk=None):
+        self.s = settings
+        self.emit = emit                 # called from the rig thread
+        self._sdk = sdk
+        self.device = None
+        self.axes: set[str] = set()
+        self.armed = False
+        self._cmd = Command()
+        self._stamp = 0.0
+        self._jog = 0
+        self._jog_since = 0.0
+        self._driving = False
+        self._origin = None
+        self._slide_start = None
+        self._sweep_dir = 0
+        self._sweep_prev = 0.0
+        self._flipped = 0.0
+        self._tilt_sign, self._tilt_best = -1, 1e9
+        self._laser_until = 0.0
+        self._last_status = 0.0
+        self._jobs: queue.Queue = queue.Queue()
+        self._alive = True
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    @property
+    def sdk(self):
+        if self._sdk is None:
+            import edelkrone
+            self._sdk = edelkrone
+        return self._sdk
+
+    # ---- requests (any thread) -------------------------------------------------
+
+    def scan(self):
+        self.disarm()
+        self._jobs.put(("scan", self._scan))
+
+    def connect(self, head_mac: str, module_macs: list[str]):
+        self.disarm()
+        self._jobs.put(("connect", lambda: self._connect(head_mac, list(module_macs))))
+
+    def disconnect(self):
+        self.disarm()
+        self._jobs.put(("disconnect", self._disconnect))
+
+    def arm(self) -> bool:
+        if self.device is None:
+            self.emit("error", "Connect a device first.")
+            return False
+        self._origin = None
+        self._sweep_dir = 0
+        self._jog = 0
+        self.armed = True
+        self.emit("armed", True)
+        return True
+
+    def disarm(self):
+        was = self.armed
+        self.armed = False
+        self._cmd = Command()
+        if was:
+            self.emit("armed", False)
+
+    def stop(self):
+        """Stop everything, now."""
+        self.disarm()
+        self._jog = 0
+        self._laser_until = min(self._laser_until, time.monotonic()) if self._laser_until else 0.0
+        device = self.device
+        if device is not None:
+            threading.Thread(target=lambda: self._safely(device.move.stop), daemon=True).start()
+
+    def set_command(self, cmd: Command):
+        self._cmd = cmd
+        self._stamp = time.monotonic()
+
+    def jog(self, direction: int):
+        """Hold-to-drive slider: -1, 0, +1. No limits, so it is only for measuring the rail."""
+        if direction:
+            self.disarm()
+            self._jog_since = time.monotonic()
+        self._jog = direction
+
+    def slide_to(self, cm: float):
+        self.disarm()
+        self._jobs.put(("slide", lambda: self._slide_to(cm)))
+
+    def focus_setup(self):
+        self.disarm()
+        self._jobs.put(("focus", self._focus_setup))
+
+    def focus_to(self, percent: float):
+        self._jobs.put(("focus", lambda: self._focus_to(percent)))
+
+    def laser(self):
+        self.disarm()
+        self._jobs.put(("laser", self._laser_on))
+
+    def mark_end(self, which: str):
+        """Remember where the slider is now as one end of its working range."""
+        pos = self._slide_pos()
+        if pos is None:
+            self.emit("error", "The slider position is unknown.")
+            return
+        if which == "toward":
+            self.s.slide_min = round(pos + RAIL_MARGIN, 1)
+        else:
+            self.s.slide_max = round(pos - RAIL_MARGIN, 1)
+        self.emit("limits", (self.s.slide_min, self.s.slide_max))
+
+    def close(self):
+        self.stop()
+        self._jobs.put(("quit", self._quit))
+        if self._thread.is_alive():
+            self._thread.join(timeout=8.0)
+
+    # ---- the rig thread --------------------------------------------------------
+
+    def _safely(self, call):
+        try:
+            call()
+        except Exception as e:
+            self.emit("error", f"{type(e).__name__}: {e}")
+
+    def _run(self):
+        while self._alive:
+            try:
+                name, job = self._jobs.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                self.emit("busy", name)
+                self._safely(job)
+                self.emit("busy", "")
+                continue
+            self._tick()
+            time.sleep(PERIOD)
+
+    def _tick(self):
+        if self.device is None:
+            return
+        try:
+            self.drive(time.monotonic())
+            now = time.monotonic()
+            if self._laser_until and now >= self._laser_until:
+                self._laser_off()
+            if now - self._last_status > 0.25:
+                self._last_status = now
+                self._report()
+        except Exception as e:
+            self.disarm()
+            self._jog = 0
+            self.emit("error", f"Device link: {type(e).__name__}: {e}")
+            with suppress(Exception):
+                self.device.move.stop()
+
+    def drive(self, now: float):
+        """One step: decide what to send and send it."""
+        axes = {}
+        fresh = now - self._stamp < 0.5
+        if self.armed:
+            cmd = self._cmd if fresh else Command()
+            if cmd.search:
+                pan, tilt = self._sweep(cmd.search, now)
+                slide = 0.0
+            else:
+                self._sweep_dir = 0
+                pan, tilt = self._hold_in_range(cmd.pan, cmd.tilt)
+                slide = self._limit_slide(cmd.slide)
+            if not self.armed:               # a backstop fired while deciding
+                return
+            for name, value in (("pan", pan), ("tilt", tilt), ("slide", slide)):
+                if name in self.axes:
+                    axes[name] = value
+        elif self._jog and "slide" in self.axes and now - self._jog_since < JOG_MAX_SECONDS:
+            axes = {"slide": self._jog * JOG_SPEED}
+        if axes:
+            self.device.move.joystick(**axes)
+            self._driving = True
+        elif self._driving:
+            self._driving = False
+            self.device.move.stop()
+
+    def _pose(self):
+        return self.device.status.pose
+
+    def _ensure_origin(self):
+        pose = self._pose()
+        if self._origin is None and pose.pan_deg is not None:
+            self._origin = (pose.pan_deg, pose.tilt_deg)
+        return pose
+
+    def _hold_in_range(self, pan, tilt):
+        pose = self._ensure_origin()
+        if self._origin is None:
+            return 0.0, 0.0
+        out = [pan, tilt]
+        limits = (self.s.pan_range, self.s.tilt_range)
+        for i, pos in enumerate((pose.pan_deg, pose.tilt_deg)):
+            if pos is None or self._origin[i] is None:
+                continue
+            delta = wrap(pos - self._origin[i])
+            if abs(delta) > limits[i] + 30.0:          # the direction assumption is wrong
+                self.disarm()
+                self.emit("error", "The head went far past its limits: tracking is off.")
+                return 0.0, 0.0
+            if abs(delta) >= limits[i] and out[i] * delta > 0:
+                out[i] = 0.0                           # no further out; back is allowed
+        return out[0], out[1]
+
+    def _sweep(self, first_dir, now):
+        pose = self._ensure_origin()
+        if self._origin is None or pose.pan_deg is None:
+            return 0.0, 0.0
+        if not self._sweep_dir:
+            self._sweep_dir, self._sweep_prev = first_dir, 1e9
+            self._tilt_sign, self._tilt_best = -1, 1e9
+        off = abs(wrap(pose.pan_deg - self._origin[0]))
+        if off >= 0.9 * self.s.pan_range and off > self._sweep_prev + 0.3 and now - self._flipped > 1.5:
+            self._sweep_dir, self._flipped = -self._sweep_dir, now
+        self._sweep_prev = off
+        tilt = 0.0
+        if pose.tilt_deg is not None and self._origin[1] is not None:
+            d = pose.tilt_deg - self._origin[1]
+            if abs(d) > 4.0:
+                if abs(d) > self._tilt_best + 2.0:     # going the wrong way: flip
+                    self._tilt_sign, self._tilt_best = -self._tilt_sign, abs(d)
+                self._tilt_best = min(self._tilt_best, abs(d))
+                tilt = self._tilt_sign * (0.12 if d > 0 else -0.12)
+        return self._sweep_dir * self.s.search_speed, tilt
+
+    def _slide_pos(self):
+        if self.device is None or "slide" not in self.axes:
+            return None
+        return self._pose().slide_cm
+
+    def slide_window(self):
+        if self.s.slide_min is not None and self.s.slide_max is not None:
+            return self.s.slide_min, self.s.slide_max
+        if self._slide_start is None:
+            return None
+        lo = self.s.slide_min if self.s.slide_min is not None else self._slide_start - 5.0
+        hi = self.s.slide_max if self.s.slide_max is not None else self._slide_start + 5.0
+        return lo, hi
+
+    def _limit_slide(self, speed):
+        pos, window = self._slide_pos(), self.slide_window()
+        if not speed or pos is None or window is None:
+            return 0.0
+        room = pos - window[0] if speed < 0 else window[1] - pos
+        if room <= 0:
+            return 0.0
+        return speed * min(1.0, max(0.3, room / 6.0))   # slow down near the end
+
+    def _report(self):
+        status = self.device.status
+        pose = status.pose
+        self.emit("status", {
+            "pan": pose.pan_deg, "tilt": pose.tilt_deg, "slide": pose.slide_cm,
+            "battery": getattr(status, "battery_percent", None),
+            "window": self.slide_window(),
+        })
+
+    # ---- jobs ------------------------------------------------------------------
+
+    def _scan(self):
+        found = []
+        for u in self.sdk.discover(seconds=6.0):
+            layout = getattr(u.layout, "name", None)
+            found.append({"name": u.name, "mac": u.mac, "signal": u.signal,
+                          "layout": "" if layout is None else layout.lower(),
+                          "modules": list(u.modules), "head": is_head(u.name)})
+        if self.device is not None:
+            info = self.device.info
+            if not any(f["mac"] == info.mac for f in found):
+                found.append({"name": info.name, "mac": info.mac, "signal": None,
+                              "layout": "connected", "modules": list(info.modules), "head": is_head(info.name)})
+        self.emit("units", found)
+
+    def _connect(self, head_mac, module_macs):
+        self._disconnect()
+        kwargs = {"mac": head_mac}
+        if module_macs:
+            kwargs["with_modules"] = module_macs
+        device = self.sdk.connect(**kwargs)
+        self.attach(device)
+
+    def attach(self, device):
+        """Take over a connected device (also used by the tests with a stand-in)."""
+        self.axes = {a.name.lower() for a in device.info.axes}
+        with suppress(Exception):
+            device.poll_position()
+            time.sleep(0.8)
+            device.refresh()
+        self.device = device
+        self._slide_start = device.status.pose.slide_cm
+        caps = {c.name.lower() for c in device.info.capabilities}
+        self.emit("connected", {"name": device.info.name, "axes": sorted(self.axes),
+                                "modules": list(device.info.modules), "focus": "focus" in caps,
+                                "laser": "target" in caps})
+
+    def _disconnect(self):
+        device, self.device = self.device, None
+        self.axes = set()
+        self._slide_start = None
+        if device is not None:
+            with suppress(Exception):
+                device.move.stop()
+            with suppress(Exception):
+                device.disconnect()
+            self.emit("disconnected")
+
+    def _quit(self):
+        if self._laser_until:
+            self._laser_off()
+        self._disconnect()
+        self._alive = False
+
+    def _need(self, axis=None):
+        if self.device is None:
+            raise RuntimeError("No device is connected.")
+        if axis and axis not in self.axes:
+            raise RuntimeError("The connected group does not have this axis.")
+
+    def _slide_to(self, cm):
+        self._need("slide")
+        window = self.slide_window()
+        if window:
+            cm = max(window[0], min(window[1], cm))
+        self.device.move.to(slide_cm=cm)
+
+    def _focus_setup(self):
+        self._need()
+        self.device.focus.setup(timeout=120.0)
+        self.emit("focus", self.device.focus.percent())
+
+    def _focus_to(self, percent):
+        self._need()
+        self.emit("focus", self.device.focus.move_to_percent(percent))
+
+    # The range laser has no public call in SDK 0.1.5; this uses the SDK's own internal
+    # "learn" command, the same one the edelkrone app uses to light the laser.
+    def _learn(self, name):
+        from edelkrone.protocol._generated.head_module import LibHeadModuleMk2TargetLearnArgument as Learn
+        session = self.device.point._session
+        session.send(session.commands.point.learn(0, getattr(Learn, name)))
+
+    def _laser_on(self):
+        self._need()
+        self._learn("LASER_ON")
+        self._laser_until = time.monotonic() + LASER_SECONDS
+        self.emit("laser", True)
+
+    def _laser_off(self):
+        self._laser_until = 0.0
+        if self.device is not None:
+            self._safely(lambda: self._learn("ABORT"))
+        self.emit("laser", False)
