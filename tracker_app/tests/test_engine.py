@@ -1368,6 +1368,17 @@ def test_a_slider_goes_where_it_is_pressed_and_ignores_the_wheel_even_inside_a_s
     assert slider.value() == before, "the wheel does not move a slider"
 
 
+def test_a_silly_phone_angle_in_the_settings_is_dropped():
+    import json
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as d:
+        path = Path(d) / "s.json"
+        path.write_text(json.dumps({"phone_fov": 0.9}))
+        assert Settings.load(path).phone_fov == 0.0
+        path.write_text(json.dumps({"phone_fov": 68.0}))
+        assert Settings.load(path).phone_fov == 68.0
+
+
 if __name__ == "__main__":
     failed = 0
     for name, test in list(globals().items()):

@@ -306,7 +306,8 @@ class SafetyTab(QWidget):
     def phone_view(self, model: str | None, connected: bool = True):
         """(text, horizontal angle in degrees or 0 when unknown). The model is that of the camera connected now."""
         if self.s.phone_fov > 0:
-            return f"Angle entered by hand: {self.s.phone_fov:.1f}°.", self.s.phone_fov
+            note = " That is very narrow: is it a slip? Enter 0 to use the phone's model." if self.s.phone_fov < 20 else ""
+            return f"Angle entered by hand: {self.s.phone_fov:.1f}°.{note}", self.s.phone_fov
         if not connected:
             return ("No camera is connected, so no phone model is known. Connect the iPhone (Tracking tab) "
                     "or enter the angle by hand below.", 0.0)

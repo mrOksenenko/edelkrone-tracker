@@ -5,6 +5,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+MIN_PHONE_FOV = 5.0      # degrees: no phone camera sees less across the picture
 PATH = Path.home() / "Library/Application Support/edelkrone Tracker/settings.json"
 
 
@@ -128,5 +129,7 @@ class Settings:
         from engine import lenslib
         s = cls(**known)
         s.focus_source = "size"                          # the phone's own focus is not used any more
+        if 0 < s.phone_fov < MIN_PHONE_FOV:              # a scrolled-over field, not a camera: use the phone's model
+            s.phone_fov = 0.0
         lenslib.ensure(s)
         return s
