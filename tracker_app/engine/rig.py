@@ -24,9 +24,16 @@ from .tracking import Command
 
 PERIOD = 0.1
 JOG_SPEED = 0.25
-HAND_SPEED = 0.35          # head speed with a stick pushed all the way
 JOG_MAX_SECONDS = 60.0
 LASER_SECONDS = 10.0
+FOCUS_HAND_RATE = 15.0      # percent of the ring per second while a focus button is held
+FOCUS_PERIOD = 0.5          # s between targets sent to the focus motor: every call takes the head's time
+FOCUS_READ = 2.0            # s between readings of the ring position, only while tracking is off
+FOCUS_SLOW = 0.08           # s: a focus call that takes longer than this is written to the log
+FOCUS_QUIET = 0.3           # s the head must have been nearly still before the follower moves the ring:
+FOCUS_STILL = 0.15          #   a focus move slows the head down for about half a second (seen in the recordings)
+FOCUS_FORCE = 3.0           # s after which a big enough gap is closed even while the head moves
+FOCUS_BIG = 3.0             # percent: what counts as a big gap
 RAIL_MARGIN = 2.0
 
 
@@ -62,6 +69,18 @@ class Rig:
         self._keys_told = 0.0
         self._slide_hand = (0, 0.0)      # slider buttons: direction -1/0/+1, when it was last repeated
         self._lit = False                # laser state during a drawing
+        self._focus_ok = False           # the device knows the ends of the ring
+        self._focus_want = None          # (percent, time) asked for by the follower
+        self._focus_hand = (0, 0.0)      # direction of a held button, when
+        self._focus_last = None          # last percent sent
+        self._focus_sent_t = 0.0
+        self._focus_read_t = 0.0
+        self._focus_pct = None
+        self._focus_spent = 0.0          # s of link time the focus took in this round
+        self._focus_thread = None        # the write to the focus motor that is under way
+        self._busy_t = 0.0               # when the head last had a stick command above FOCUS_STILL
+        self._focus_bad = 0              # writes that failed since the last look
+        self._focus_err = None
         self._plot_told = 0.0
         self._last_status = 0.0
         self._jobs: queue.Queue = queue.Queue()
@@ -125,6 +144,8 @@ class Rig:
         self._jog = 0
         self._slide_hand = (0, 0.0)
         self._hand = (0.0, 0.0)
+        self._focus_hand = (0, 0.0)
+        self._focus_want = None
         self._laser_until = min(self._laser_until, time.monotonic()) if self._laser_until else 0.0
         device = self.device
         if device is not None:
@@ -170,6 +191,29 @@ class Rig:
         self.cancel_draw()
         self.disarm()
         self._jobs.put(("focus", self._focus_setup))
+
+    @property
+    def focus_ready(self) -> bool:
+        return self._focus_ok and self.device is not None
+
+    def head_ahead(self, activity: float):
+        """How hard the tracker is about to drive the head (0..1), from its own forecast: the stick it aims for
+        and the speed of the subject. While that is above FOCUS_STILL the head counts as busy, so the ring
+        waits for the pause the forecast shows, instead of cutting into a move."""
+        if activity > FOCUS_STILL:
+            self._busy_t = time.monotonic()
+
+    def focus_target(self, percent: float):
+        """The follower's ring position. Must be repeated: after 0.5 s it counts as gone."""
+        self._focus_want = (max(0.0, min(100.0, percent)), time.monotonic())
+
+    def focus_hand(self, direction: int):
+        """Focus buttons in the window; repeat while held."""
+        self._focus_hand = (direction, time.monotonic()) if direction else (0, 0.0)
+
+    def focus_read(self, name: str):
+        """Read the ring position now and report it as ("focus_read", (name, percent))."""
+        self._jobs.put(("focus", lambda: self._focus_reading(name)))
 
     def focus_to(self, percent: float):
         self.cancel_draw()
@@ -219,6 +263,14 @@ class Rig:
         self._keys = keys.Player(plan)
         return True
 
+    def update_keys(self, plan: keys.Plan):
+        """Change the speed, the slowing and the wait of a run in progress. The points and the mode stay."""
+        player = self._keys
+        if player is None or player.done or not 0.0 < plan.speed <= 1.0:
+            return
+        player.plan.speed, player.plan.ease = plan.speed, plan.ease
+        player.plan.slow_cm, player.plan.dwell = plan.slow_cm, plan.dwell
+
     @property
     def keys_running(self) -> bool:
         return self._keys is not None
@@ -267,8 +319,10 @@ class Rig:
                 self._safely(job)
                 self.emit("busy", "")
                 continue
+            self._focus_spent = 0.0
             self._tick()
-            time.sleep(PERIOD)
+            time.sleep(max(0.0, PERIOD - self._focus_spent))     # a focus call takes its time out of the pause,
+                                                                 # so that the head keeps its rhythm
 
     def _tick(self):
         if self.device is None:
@@ -276,6 +330,7 @@ class Rig:
         try:
             self.drive(time.monotonic())
             now = time.monotonic()
+            self._focus_safely(now)
             if self._laser_until and now >= self._laser_until:
                 self._laser_off()
             if now - self._last_status > 0.25:
@@ -318,7 +373,7 @@ class Rig:
             inverted = (self.s.invert_pan, self.s.invert_tilt)     # same sense as tracking
             for name, value, invert in zip(("pan", "tilt"), self._hand, inverted):
                 if name in self.axes:
-                    axes[name] = value * HAND_SPEED * (-1 if invert else 1)
+                    axes[name] = value * self.s.hand_speed * (-1 if invert else 1)
         elif self._jog and "slide" in self.axes and now - self._jog_since < JOG_MAX_SECONDS:
             axes = {"slide": self._jog * JOG_SPEED}
         direction, stamp = self._slide_hand
@@ -368,6 +423,8 @@ class Rig:
                 axes = {{"pan": "tilt", "tilt": "pan"}.get(k, k): v for k, v in axes.items()}
             self.device.move.joystick(**axes)
             self._driving = True
+            if max([abs(v) for k, v in axes.items() if k in ("pan", "tilt")] or [0.0]) > FOCUS_STILL:
+                self._busy_t = time.monotonic()
         elif self._driving:
             self._driving = False
             self.device.move.stop()
@@ -466,6 +523,17 @@ class Rig:
                 tilt = self._tilt_sign * (0.12 if d > 0 else -0.12)
         return self._sweep_dir * self.s.search_speed, tilt
 
+    def pose_now(self):
+        """(pan_deg, tilt_deg, slide_cm) as the device last reported, or None. For the tracking record."""
+        device = self.device
+        if device is None:
+            return None
+        try:
+            pose = self._pose()
+            return pose.pan_deg, pose.tilt_deg, pose.slide_cm
+        except Exception:
+            return None
+
     def _slide_pos(self):
         if self.device is None or "slide" not in self.axes:
             return None
@@ -526,10 +594,16 @@ class Rig:
             device.refresh()
         self.device = device
         self._slide_start = device.status.pose.slide_cm
+        self._focus_ok, self._focus_last, self._focus_want = False, None, None
         caps = {c.name.lower() for c in device.info.capabilities}
         self.emit("connected", {"name": device.info.name, "axes": sorted(self.axes),
                                 "modules": list(device.info.modules), "focus": "focus" in caps,
                                 "laser": "target" in caps})
+        if "focus" in caps:                          # a unit that kept the lens ends since it was switched on
+            with suppress(Exception):
+                self._focus_pct = device.focus.percent()
+                self._focus_ok = True
+                self.emit("focus_pos", self._focus_pct)
 
     def _disconnect(self):
         self.cancel_keys()
@@ -566,12 +640,113 @@ class Rig:
 
     def _focus_setup(self):
         self._need()
+        self._focus_want, self._focus_hand = None, (0, 0.0)
         self.device.focus.setup(timeout=120.0)
-        self.emit("focus", self.device.focus.percent())
+        self._focus_ok = True
+        self._focus_pct = self._focus_last = self.device.focus.percent()
+        self.emit("focus", self._focus_pct)
 
     def _focus_to(self, percent):
         self._need()
-        self.emit("focus", self.device.focus.move_to_percent(percent))
+        self._focus_want, self._focus_hand = None, (0, 0.0)
+        self._focus_pct = self._focus_last = self.device.focus.move_to_percent(percent)
+        self.emit("focus", self._focus_pct)
+
+    def _focus_reading(self, name):
+        self._need()
+        self._focus_pct = self.device.focus.percent()
+        self.emit("focus_read", (name, self._focus_pct))
+
+    def _focus_safely(self, now):
+        """A focus motor that does not answer must not stop the head: it stops following and says so."""
+        try:
+            self._focus_step(now)
+            self._focus_failed = 0
+        except Exception as e:
+            self._focus_failed = getattr(self, "_focus_failed", 0) + 1
+            if self._focus_failed >= 3:
+                self._focus_want, self._focus_hand, self._focus_failed = None, (0, 0.0), 0
+                self._focus_ok = False
+                self.emit("error", f"Focus motor: {type(e).__name__}: {e}. Learn the lens again to carry on.")
+
+    def _focus_step(self, now):
+        """Streams ring positions to the focus motor: what a held button or the follower asks for.
+        The device moves the ring itself, at its own pace, and stops at the ends it learned."""
+        if not self._focus_ok or self.device is None or self._plot is not None:
+            return
+        if self._focus_bad:                  # the write made on the side failed: say so from here
+            self._focus_bad, err = 0, self._focus_err
+            raise err
+        target = None
+        direction, stamp = self._focus_hand
+        if direction and now - stamp < 0.5:
+            base = self._focus_last if self._focus_last is not None else self._focus_pct
+            if base is not None:
+                target = max(0.0, min(100.0, base + direction * FOCUS_HAND_RATE * FOCUS_PERIOD))
+        elif self._focus_want is not None and now - self._focus_want[1] < 0.5:
+            target = self._focus_want[0]
+        if target is not None and now - self._focus_sent_t >= FOCUS_PERIOD:
+            gap = FOCUS_BIG if self._focus_last is None else abs(target - self._focus_last)
+            if direction and now - stamp < 0.5:
+                go = gap >= 0.3                              # a button held by hand is not held back
+            else:                                            # the follower waits for the head to be still
+                quiet = now - self._busy_t >= FOCUS_QUIET
+                overdue = now - self._focus_sent_t >= FOCUS_FORCE
+                go = (quiet and gap >= max(self.s.focus_deadband, 0.1)) or (overdue and gap >= FOCUS_BIG)
+            if go:
+                if self._focus_send(target):
+                    self._focus_last = target
+                    self._focus_sent_t = now
+        if self.armed or (self._focus_want is not None and now - self._focus_want[1] < 2.0):
+            return                          # while the head is being driven it gets the link to itself
+        if now - self._focus_read_t >= FOCUS_READ:
+            self._focus_read_t = now
+            began = time.monotonic()
+            self._focus_pct = self.device.focus.percent()
+            self._focus_slow("read", began)
+            self.emit("focus_pos", self._focus_pct)
+
+    def _focus_send(self, target):
+        """Hands a ring position to the focus motor without making the head wait.
+
+        The write takes the link for 90-150 ms. Done between two stick commands it left the head
+        without a command for twice as long, and the head stood still at every focus move. So it is
+        written from a thread of its own, straight on the link (the focus has no reply to wait for),
+        while the loop is in its pause. One write at a time; a target that arrives meanwhile is
+        dropped, the next one is newer anyway."""
+        if self._focus_thread is not None and self._focus_thread.is_alive():
+            return False
+        session = self.device.focus._session
+        self._focus_thread = threading.Thread(target=self._focus_write, args=(session, target), daemon=True)
+        self._focus_thread.start()
+        return True
+
+    def _focus_write(self, session, target):
+        began = time.monotonic()
+        try:
+            command = session.commands.numeric_focus_move_percent(target)
+            link = getattr(session, "_link", None)
+            if link is not None and hasattr(command, "encode"):
+                link.write(command.channel, command.encode())
+            else:
+                session.send(command)
+            self._focus_bad = 0
+        except Exception as e:
+            self._focus_err, self._focus_bad = e, self._focus_bad + 1
+        took = time.monotonic() - began
+        if took > FOCUS_SLOW:
+            logging.info("focus send took %.0f ms (on the side, the head did not wait)", took * 1000)
+
+    def _focus_join(self, timeout=2.0):
+        thread = self._focus_thread
+        if thread is not None:
+            thread.join(timeout)
+
+    def _focus_slow(self, what, began):
+        took = time.monotonic() - began
+        self._focus_spent = getattr(self, "_focus_spent", 0.0) + took
+        if took > FOCUS_SLOW:
+            logging.info("focus %s took %.0f ms (the head waited)", what, took * 1000)
 
     # The range laser has no public call in SDK 0.1.5; this uses the SDK's own internal
     # "learn" command, the same one the edelkrone app uses to light the laser.

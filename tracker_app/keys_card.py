@@ -56,6 +56,9 @@ class KeysCard(theme.Card):
         self.ease = self.add(window.check("Slow down into every point", "key_ease"))
         self.add(window.slider("Slowing starts this far before a point, cm", "key_slow_cm", 2, 30, 1))
         self.add(window.slider("Wait at every point, s", "key_dwell", 0, 10, 0.5))
+        for key in ("key_speed", "key_slow_cm", "key_dwell"):       # these may be changed during a run
+            window.sliders[key][0].valueChanged.connect(lambda _: self._live())
+        self.ease.toggled.connect(lambda _: self._live())
         self.add(theme.label("Without slowing the carriage keeps its speed up to every point and passes the "
                              "middle ones without stopping; it always stops at the ends and when the direction "
                              "turns round, abruptly at speed.", "muted", wrap=True))
@@ -182,6 +185,11 @@ class KeysCard(theme.Card):
             self._enable()
         else:
             self.status.setText("It did not start: see the message at the bottom of the window.")
+
+    def _live(self):
+        """Speed, slowing and wait take effect at once while the slider is driving."""
+        if self.running:
+            self.rig.update_keys(self.plan())
 
     def on_position(self, cm):
         self.here = cm

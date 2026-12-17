@@ -75,6 +75,8 @@ class SafetyTab(QWidget):
                                          "camera records. Keep the subject inside it.")
         show = zone.add(window.check("Show the zone on the preview", "zone_on"))
         show.toggled.connect(lambda _: window.update_zone())
+        inside = zone.add(window.check("Hold the person inside the zone (position in frame, thirds)", "frame_in_zone"))
+        inside.toggled.connect(lambda _: window.update_zone())
         thirds = zone.add(window.check("Show the grid of thirds", "show_thirds"))
         thirds.toggled.connect(lambda _: window.preview.update())
         self.adjust_button = theme.button("Adjust on the picture", on_click=self.toggle_adjust)

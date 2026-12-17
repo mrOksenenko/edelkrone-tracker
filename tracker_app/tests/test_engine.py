@@ -1,12 +1,16 @@
 """Checks the tracking and safety logic against a stand-in rig. Touches no hardware."""
+import math
 import sys
+import threading
 import time
 from pathlib import Path
+
+import numpy as np
 from types import SimpleNamespace as NS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from engine import draw, font, grouping, keys, optics, vision
+from engine import draw, focus, font, grouping, keys, optics, vision
 from engine.rig import Rig
 from engine.settings import Settings
 from engine.tracking import Command, Tracker
@@ -653,6 +657,441 @@ def test_settings_keep_keypoints_and_the_camera():
         back = Settings.load(path)
         assert back.key_points == [1.5, -4.0] and back.key_mode == "pingpong" and back.lens_focal == 24.0
         assert Settings().key_points == [] and Settings().key_points is not Settings().key_points
+
+
+# ---- a better tracker --------------------------------------------------------------------
+
+def walk(lag_fix, lead=0.1, speed=0.25, latency=0.2, seconds=30.0, **kw):
+    """A head that turns 1.5 half-pictures per second at full stick, seeing the subject `latency` late.
+    Returns the true offset behind a subject that walks on at `speed` (half pictures per second)."""
+    t = Tracker(Settings(lead_time=lead, lag_fix=lag_fix, smoothness=0.1, head_model=False, **kw))
+    dt, history, theta, offsets = 1 / 30, [], 0.0, []
+    for i in range(int(seconds / dt)):
+        subject = speed * i * dt
+        history.append((subject, theta))
+        seen_subject, seen_theta = history[max(0, i - round(latency / dt))]
+        cx = W / 2 + (seen_subject - seen_theta) * W / 2
+        cmd, _ = t.update([(cx - 60, H / 2 - 150, 120, 300)], W, H, 1.0 + i * dt, True)
+        theta += 1.5 * cmd.pan * dt
+        offsets.append(subject - theta)
+    return offsets
+
+
+class LateHead:
+    """A head like the real one: a command shows after `delay` seconds and the head then gets up to speed with
+    a lag. `gain` is half pictures per second at full command; position in half pictures."""
+
+    def __init__(self, gain=(0.43, 0.69), delay=0.35, lag=0.5, dt=1 / 30):
+        self.gain, self.lag, self.dt = gain, lag, dt
+        self.queue = [(0.0, 0.0)] * max(1, round(delay / dt))
+        self.speed, self.pos = [0.0, 0.0], [0.0, 0.0]
+
+    def step(self, pan, tilt):
+        self.queue.append((pan, tilt))
+        cmd = self.queue.pop(0)
+        a = self.dt / (self.dt + self.lag)
+        for i, sign in ((0, 1.0), (1, -1.0)):          # a command to tilt up moves the subject down in the picture
+            self.speed[i] += (self.gain[i] * cmd[i] - self.speed[i]) * a
+            self.pos[i] += sign * self.speed[i] * self.dt
+        return self.pos[0], self.pos[1]
+
+
+def follow(settings, subject, seconds, camera_delay=0.15, **head):
+    """Track `subject(t) -> (x, y)` (half pictures) with a late head seen through a late camera.
+    Returns the true offsets (x, y) and the commands (pan, tilt) frame by frame."""
+    t, h, dt = Tracker(settings), LateHead(**head), 1 / 30
+    seen, true, cmds = [], [], []
+    for i in range(int(seconds / dt)):
+        sx, sy = subject(i * dt)
+        seen.append((sx - h.pos[0], sy - h.pos[1]))
+        ex, ey = seen[max(0, i - round(camera_delay / dt))]
+        cmd, _ = t.update([(settings.target_x * W + ex * W / 2 - 60, settings.target_y * H + ey * H / 2 - 300 * settings.body_point,
+                            120, 300)], W, H, 1.0 + i * dt, True)
+        h.step(cmd.pan, cmd.tilt)
+        true.append((sx - h.pos[0], sy - h.pos[1]))
+        cmds.append((cmd.pan, cmd.tilt))
+    return true, cmds
+
+
+def test_steady_lag_behind_a_walking_subject_is_taken_out():
+    plain = walk(0.0, deadzone=0.03)
+    fixed = walk(0.3, deadzone=0.03)
+    assert abs(sum(plain[-300:]) / 300) > 0.12                 # a P-only head stays well behind a walker
+    assert abs(sum(fixed[-300:]) / 300) < 0.6 * abs(sum(plain[-300:]) / 300)
+    assert max(abs(x) for x in fixed[-300:]) < 0.1
+
+
+def test_the_lag_fix_does_not_make_a_standing_subject_creep_or_overshoot():
+    t = Tracker(Settings(lag_fix=0.4, lead_time=0.1))
+    moved = [t.update([(640 + 32 - 60, 210, 120, 300)], W, H, 1.0 + i / 30, True)[0].pan for i in range(600)]
+    assert not any(moved)                                      # 5 % off centre is inside the dead zone
+    stopping = walk(0.3, speed=0.25, deadzone=0.03)
+    t2 = [x for x in walk(0.3, deadzone=0.03, seconds=40.0)]
+    assert min(t2[-100:]) > -0.1
+
+
+def test_the_speed_filter_ignores_jitter_but_not_a_start():
+    t = Tracker(Settings(lead_time=0.3, damping=0.0, smoothness=0.0, deadzone=0.0, lag_fix=0.0))
+    import random
+    random.seed(1)
+    for i in range(60):                                        # a still subject, a box that shakes by 3 px
+        t.update([(640 - 60 + random.uniform(-3, 3), 210, 120, 300)], W, H, 1.0 + i / 30, True)
+    assert max(abs(v) for v in t.vel) < 0.15
+    for i in range(30):                                        # now it walks off to the right
+        t.update([(580 + 8.0 * (i + 1), 210, 120, 300)], W, H, 3.0 + i / 30, True)
+    assert t.vel[0] > 0.3
+
+
+def test_framing_inside_the_camera_zone():
+    z = optics.zone(optics.Lens(12.48, 7.02, 16.0), optics.phone_h_fov(28.0), 16 / 9)
+    x, y, w, h = optics.frame_box(z)
+    assert abs(x + w / 2 - 0.5) < 1e-9 and 0.6 < w < 0.66
+    assert optics.frame_box(z, use=False) == (0.0, 0.0, 1.0, 1.0)
+    assert optics.frame_box(None) == (0.0, 0.0, 1.0, 1.0)
+    assert optics.frame_box(optics.zone(optics.Lens(12.48, 7.02, 6.0), optics.phone_h_fov(28.0), 16 / 9)) == (0.0, 0.0, 1.0, 1.0)
+    s = Settings(smoothness=0.0, damping=0.0, deadzone=0.0, lead_time=0.0, lag_fix=0.0, target_x=2 / 3)
+    t = Tracker(s)
+    t.frame = (x, y, w, h)
+    spot = (x + 2 / 3 * w) * W                                 # the right third of the zone, in picture pixels
+    cmd, view = t.update([box(spot, 100)], W, H, 1.0, True)
+    assert abs(view.err[0]) < 1e-9 and cmd.pan == 0.0
+    cmd, _ = t.update([box(spot + 200, 100)], W, H, 1.1, True)
+    assert cmd.pan > 0
+
+
+def test_two_people_crossing_do_not_swap_the_target():
+    t = Tracker(Settings())
+    left, right = 300.0, 980.0
+    for i in range(40):                                        # the followed one (big) goes right, the other left
+        a, b = left + 15 * i, right - 15 * i
+        t.update([box(a, 100, h=320), box(b, 200, h=260)], W, H, 1.0 + i / 30, True)
+    assert t.box[3] == 320 or abs(t.box[3] - 320) < 1          # still the same, taller person
+    cx = t.box[0] + t.box[2] / 2
+    assert abs(cx - (left + 15 * 39)) < 1
+
+
+def test_acceleration_limit_and_space_in_front_of_a_walker():
+    s = Settings(smoothness=0.0, damping=0.0, deadzone=0.0, lead_time=0.0, lag_fix=0.0, max_accel=1.0, max_speed=1.0)
+    t = Tracker(s)
+    first = t.update([box(1100, 100)], W, H, 1.0, True)[0].pan
+    outs = [t.update([box(1100, 100)], W, H, 1.0 + i / 30, True)[0].pan for i in range(1, 10)]
+    assert all(b - a <= 1.0 / 30 + 1e-9 for a, b in zip([first, *outs], outs))     # at most 1.0 per second
+    r = Tracker(Settings(smoothness=0.0, lead_room=0.1, lag_fix=0.0, lead_time=0.0))
+    for i in range(300):
+        r.update([box(1000, 100)], W, H, 1.0 + i / 30, True)     # keeps turning right: the subject goes right
+    assert r.room < -0.05                                       # so the spot to hold it on moves to the left
+    assert Tracker(Settings(lead_room=0.0)).room == 0.0
+
+
+def test_tracking_record_and_report(tmp_path=None):
+    import math
+    import tempfile
+    from engine import telemetry
+    with tempfile.TemporaryDirectory() as folder:
+        rec = telemetry.Recorder(Path(folder))
+        assert rec.start(Settings(swap_axes=False)) and rec.active
+        t, theta, dt = Tracker(Settings(smoothness=0.1)), [0.0, 0.0], 1 / 30
+        head = LateHead()
+        for i in range(900):
+            tt = i * dt
+            sx, sy = 0.5 * math.sin(tt * 0.6), 0.35 * math.sin(tt * 1.7 + 1)
+            ex, ey = sx - theta[0], sy - theta[1]
+            cmd, view = t.update([(W / 2 + ex * W / 2 - 60, 0.4 * H + ey * H / 2 - 300 * 0.3, 120, 300)], W, H, 1.0 + tt, True)
+            theta[0], theta[1] = head.step(cmd.pan, cmd.tilt)          # a head wired the right way
+            rec.row(view.state, 1, view.err, (cmd.pan, cmd.tilt, 0.0), (theta[0] * 31.7, theta[1] * 17.8, None), 30.0)
+        path = rec.stop()
+        assert path.exists() and not rec.active and telemetry.latest(Path(folder)) == path
+        r = telemetry.analyze(path)
+        assert r["share"]["tracking"] > 0.99 and r["check"]["pan_on_x"] < -0.5 and r["check"]["tilt_on_y"] > 0.5
+        text = telemetry.report(path)
+        assert "Pan turns the right way" in text and "Tilt turns the right way" in text and "fps" in text
+        flipped = telemetry.verdict({"pan_on_x": 0.7, "pan_on_y": 0.0, "tilt_on_y": -0.8, "tilt_on_x": 0.0})
+        assert any("Invert pan" in line for line in flipped) and any("Invert tilt" in line for line in flipped)
+        crossed = telemetry.verdict({"pan_on_x": 0.0, "pan_on_y": 0.8, "tilt_on_y": 0.0, "tilt_on_x": 0.7}, False)
+        assert "swapped" in crossed[0]
+        assert "Too little" in telemetry.verdict({})[0]
+
+
+def test_head_model_follows_a_walker_and_stops_on_the_spot():
+    walks = lambda t: (0.15 * min(max(t - 3.0, 0.0), 10.0), 0.0)       # stands, walks 10 s at 0.15, then stands
+    kw = dict(smoothness=0.15, deadzone=0.05, max_speed=0.75)
+    modelled, _ = follow(Settings(**kw), walks, 30.0)
+    plain, _ = follow(Settings(head_model=False, **kw), walks, 30.0)
+    steady = [x for x, _ in modelled[8 * 30:12 * 30]]
+    assert 0 <= sum(steady) / len(steady) < 0.16                        # keeps up while it walks (dead zone and all)
+    first = lambda xs: max(abs(x) for x, _ in xs[3 * 30:8 * 30])
+    assert first(modelled) < 0.8 * first(plain)                         # the start does not throw it so far
+    over = lambda xs: max(0.0, max(-x for x, _ in xs[13 * 30:]))
+    assert over(modelled) < 0.08                                        # no running past the spot after the stop
+    assert max(abs(x) for x, _ in modelled[17 * 30:]) < 0.08            # and it settles
+
+
+def test_head_model_does_not_wander_up_and_down():
+    bob = lambda t: (0.0, 0.04 * math.sin(t * 11.0))                    # a walker bobs: no reason to tilt
+    _, cmds = follow(Settings(), bob, 20.0)
+    assert max(abs(c[1]) for c in cmds) < 0.02
+    rise = lambda t: (0.0, 0.3 if t > 2.0 else 0.0)                     # a real change of height is followed
+    true, cmds = follow(Settings(), rise, 20.0)
+    assert abs(true[-1][1]) < 0.08 and max(abs(c[1]) for c in cmds) > 0.1
+    assert abs(min(y for _, y in true[300:])) < 0.1                     # without swinging past it
+
+
+def test_the_head_goes_on_along_the_path_of_a_subject_that_leaves_the_picture():
+    s = Settings(smoothness=0.1)
+    t = Tracker(s)
+    h = LateHead()
+    sx, dt = 0.0, 1 / 30
+    for i in range(240):
+        sx += 0.2 * dt
+        cmd, _ = t.update([box(W / 2 + (sx - h.pos[0]) * W / 2 - 60, 100)], W, H, 1.0 + i * dt, True)
+        h.step(cmd.pan, cmd.tilt)
+    walking = cmd.pan
+    assert walking > 0.2
+    later, states = [], set()
+    for i in range(240, 300):
+        cmd, view = t.update([], W, H, 1.0 + i * dt, True)
+        if view.state == "following":
+            later.append(cmd.pan)
+        states.add(view.state)
+    assert later and later[0] > 0.6 * walking                           # carries on at the walker's pace ...
+    assert later[-1] < later[0]                                         # ... and slows down as time goes by
+    assert all(b <= a + 1e-9 for a, b in zip(later, later[1:]))
+
+
+def test_the_head_is_learned_from_a_session():
+    from engine import telemetry
+    walks = lambda t: (0.45 * math.sin(t * 0.4), 0.25 * math.sin(t * 0.7 + 1.0))
+    dt, tr, head = 1 / 30, Tracker(Settings()), LateHead(delay=0.5, lag=0.5, gain=(13.0 / 31.7, 13.0 / 17.8))
+    rows = {k: [] for k in ("t", "pan", "tilt", "pan_deg", "tilt_deg")}
+    for i in range(int(90 / dt)):
+        sx, sy = walks(i * dt)
+        cmd, _ = tr.update([box(W / 2 + (sx - head.pos[0]) * W / 2 - 60, 100)], W, H, 1.0 + i * dt, True)
+        head.step(cmd.pan, cmd.tilt)
+        for k, v in (("t", i * dt), ("pan", cmd.pan), ("tilt", cmd.tilt), ("pan_deg", head.pos[0] * 31.7), ("tilt_deg", head.pos[1] * 17.8)):
+            rows[k].append(v)
+    fit = telemetry.head_response({k: np.array(v) for k, v in rows.items()})
+    assert fit and 0.3 <= fit["delay"] <= 0.8 and 0.2 <= fit["lag"] <= 0.9
+    assert 9.0 < fit["pan"] < 18.0
+    assert telemetry.head_response({k: np.zeros(50) for k in rows}) is None
+
+
+def test_the_slider_can_be_left_out_of_tracking():
+    def slide_after_walking_away(follow):
+        t = Tracker(Settings(slide_follow=follow, slide_deadzone=0.05))
+        out = []
+        for i in range(90):
+            h = 300 if i < 30 else 200                        # the person gets a third smaller: walked away
+            cmd, _ = t.update([box(W / 2, 100, h=h)], W, H, 1.0 + i / 30, True)
+            out.append(cmd.slide)
+        return out
+    assert any(slide_after_walking_away(True))
+    assert not any(slide_after_walking_away(False))
+
+
+def test_focus_map_from_marks():
+    s = Settings(focus_marks=[{"percent": 70.0, "size": 0.5}], focus_inf_pct=20.0, focus_macro_pct=85.0)
+    assert focus.problem(s, "size") is None                           # infinity and one subject are enough
+    assert abs(focus.percent_for(s, "size", 0.5) - 70.0) < 1e-9
+    assert abs(focus.percent_for(s, "size", 0.25) - 45.0) < 1e-9      # half the size: half way to infinity
+    assert focus.percent_for(s, "size", 0.01) < 22.0
+    assert focus.percent_for(s, "size", 5.0) == 85.0                  # never past the macro end
+    assert focus.percent_for(Settings(focus_marks=[{"percent": 70.0, "size": 0.5}]), "size", 0.4) is None
+    two = Settings(focus_marks=[{"percent": 30.0, "size": 0.2}, {"percent": 60.0, "size": 0.5}])
+    assert focus.problem(two, "size") is None and abs(focus.percent_for(two, "size", 0.35) - 45.0) < 1e-9
+    clash = Settings(focus_marks=[{"percent": 30.0, "size": 0.2}, {"percent": 60.0, "size": 0.5},
+                                  {"percent": 40.0, "size": 0.7}])
+    assert "do not agree" in focus.problem(clash, "size")
+    lens = Settings(focus_marks=[{"percent": 30.0, "size": 0.2, "lens": 0.8}, {"percent": 60.0, "size": 0.5, "lens": 0.3}])
+    assert abs(focus.percent_for(lens, "lens", 0.55) - 45.0) < 1e-9 and focus.problem(lens, "lens") is None
+
+
+def test_focus_marks_made_by_hand_may_wobble_and_the_infinity_end_does_not_bend_the_map():
+    marks = [{"percent": 57.3, "size": 0.156}, {"percent": 57.8, "size": 0.165}, {"percent": 54.8, "size": 0.194},
+             {"percent": 52.7, "size": 0.230}]
+    s = Settings(focus_marks=marks, focus_inf_pct=100.0)
+    assert focus.problem(s, "size") is None                           # half a percent the wrong way is hand noise
+    pts = focus.curve(s, "size")
+    assert pts[0][0] > 0.1 and all(b[1] <= a[1] for a, b in zip(pts, pts[1:]))
+    assert abs(focus.percent_for(s, "size", 0.194) - 54.8) < 0.5      # still through the marks
+    assert 52.7 > focus.percent_for(s, "size", 0.3) > 40.0            # and on beyond the nearest one
+    assert focus.percent_for(s, "size", 0.12) < 70.0                  # not pulled up to the infinity end
+    wrong = Settings(focus_marks=[{"percent": 60.0, "size": 0.2}, {"percent": 30.0, "size": 0.3}, {"percent": 58.0, "size": 0.4}])
+    assert "do not agree" in focus.problem(wrong, "size")
+
+
+def test_focus_follower_is_smooth_slow_and_leaves_small_changes_alone():
+    s = Settings(focus_marks=[{"percent": 30.0, "size": 0.2}, {"percent": 60.0, "size": 0.5}], focus_smooth=0.3,
+                 focus_deadband=1.0, focus_max_rate=20.0, focus_lead=0.0)
+    f = focus.Follower(s)
+    first = f.update(0.0, 0.2, "size")
+    assert abs(first - 30.0) < 1e-9
+    assert abs(f.update(0.1, 0.2, "size") - 30.0) < 1e-9               # steady: the same position, always
+    assert f.update(0.2, None, "size") is None                         # nobody there: the ring stays
+    sent, t = [first], 0.2
+    for i in range(60):                                                # the person comes closer, fast
+        t += 1 / 30
+        v = f.update(t, 0.5, "size")
+        assert v - sent[-1] <= 20.0 * 0.5 + 1e-9                       # never faster than the cap says
+        sent.append(v)
+    assert sent == sorted(sent) and abs(sent[-1] - 60.0) < 1.5
+    assert abs(f.update(t + 0.1, 0.5, "size") - 60.0) < 1.5
+    assert Follower_none(Settings())
+
+
+def test_the_follower_aims_ahead_along_the_trend_but_stays_between_the_ends():
+    marks = [{"percent": 30.0, "size": 0.2}, {"percent": 60.0, "size": 0.5}]
+    flat = focus.Follower(Settings(focus_marks=marks, focus_smooth=0.3, focus_lead=0.0, focus_max_rate=40.0))
+    lead = focus.Follower(Settings(focus_marks=marks, focus_smooth=0.3, focus_lead=0.7, focus_max_rate=40.0))
+    t = 0.0
+    for size in [0.2 + 0.003 * i for i in range(40)]:                  # the person steadily comes closer
+        t += 1 / 30
+        a, b = flat.update(t, size, "size"), lead.update(t, size, "size")
+    assert b > a + 0.5                                                 # aimed ahead of where it is now
+    assert lead.rate > 0
+    for size in [0.2 + 0.003 * i for i in range(40)] + [0.5] * 60:
+        t += 1 / 30
+        b = lead.update(t, size, "size")
+    assert b <= 60.0 + focus.LEAD_MAX + 1e-9                           # the lead is limited
+    for _ in range(90):
+        t += 1 / 30
+        b = lead.update(t, 0.5, "size")
+    assert abs(b - 60.0) < 1.0                                         # and gone once the person stands still
+
+
+def Follower_none(s):
+    return focus.Follower(s).update(0.0, 0.3, "size") is None          # no marks: nothing to send
+
+
+def test_the_tracker_reports_how_big_the_person_looks_and_whether_to_trust_it():
+    t = Tracker(Settings())
+    t.update([box(W / 2, 100, h=288)], W, H, 1.0, True)
+    assert abs(t.size_frac - 0.4) < 1e-9 and t.size_ok
+    t.update([box(W / 2, 480, h=300)], W, H, 1.1, True)                # the feet are cut off by the frame
+    assert not t.size_ok
+    t.update([], W, H, 5.0, True)
+    assert t.size_frac is None and not t.size_ok
+
+
+def test_the_rig_streams_the_focus_target_and_a_failing_motor_does_not_stop_the_head():
+    rig, device = rig_with(Settings())
+    sent = []
+    session = NS(commands=NS(numeric_focus_move_percent=lambda p: ("focus", p)), send=lambda c: sent.append(c))
+    device.focus = NS(_session=session, percent=lambda: 50.0)
+    rig._focus_ok = True
+    rig.focus_target(62.0)
+    rig._focus_step(time.monotonic())
+    rig._focus_join()
+    assert sent == [("focus", 62.0)]
+    rig._focus_step(time.monotonic())                                   # too soon, and nothing new
+    assert len(sent) == 1
+    rig.focus_hand(1)
+    rig._focus_want = None
+    rig._focus_sent_t = 0.0
+    rig._focus_step(time.monotonic())
+    rig._focus_join()
+    assert sent[-1][1] > 62.0                                           # a held button walks the target on
+    def broken():
+        raise TimeoutError("no answer")
+    device.focus = NS(_session=session, percent=broken)
+    errors = []
+    rig.emit = lambda kind, data=None: errors.append((kind, data))
+    rig._focus_read_t = 0.0
+    for _ in range(3):
+        rig._focus_read_t = 0.0
+        rig._focus_safely(time.monotonic())
+    assert not rig._focus_ok and any(k == "error" for k, _ in errors)
+
+
+def test_keypoint_speed_can_be_changed_during_a_run_but_not_the_points():
+    rig, device, plan = keys_rig([10.0, 20.0], "loop", speed=0.3, ease=False)
+    assert rig.play_keys(plan)
+    for i in range(10):
+        rig.drive(100.0 + i * 0.1)
+    slow = abs(device.sent[-1][2])
+    rig.update_keys(keys.Plan([99.0], "once", speed=0.8, ease=True, slow_cm=5.0, dwell=2.0))
+    assert rig._keys.plan.speed == 0.8 and rig._keys.plan.ease and rig._keys.plan.dwell == 2.0
+    assert rig._keys.points == [10.0, 20.0] and rig._keys.plan.mode == "loop"      # route and mode stay
+    for i in range(10, 20):
+        rig.drive(100.0 + i * 0.1)
+    assert 0.3 < abs(device.sent[-1][2]) <= 0.8 and abs(device.sent[-1][2]) != slow
+    rig.update_keys(keys.Plan([1.0], speed=5.0))                                  # nonsense is ignored
+    assert rig._keys.plan.speed == 0.8
+    rig.stop()
+    rig.drive(101.0)
+    rig.update_keys(plan)                                                         # nothing running: harmless
+
+
+def test_manual_stick_speed_follows_the_setting():
+    for speed in (0.2, 0.6):
+        rig, device = rig_with(Settings(hand_speed=speed))
+        rig.hand(1.0, -0.5)
+        rig.drive(time.monotonic())
+        assert abs(device.sent[-1][0] - speed) < 1e-9 and abs(device.sent[-1][1] + speed / 2) < 1e-9
+
+
+def test_a_focus_write_runs_on_its_own_thread_and_its_failure_comes_back_to_the_loop():
+    rig, device = rig_with(Settings())
+    gate = threading.Event()
+    seen = []
+    def slow_send(c):
+        gate.wait(2.0)
+        seen.append(c)
+    session = NS(commands=NS(numeric_focus_move_percent=lambda p: ("focus", p)), send=slow_send)
+    device.focus = NS(_session=session, percent=lambda: 50.0)
+    rig._focus_ok = True
+    rig.focus_target(60.0)
+    t0 = time.monotonic()
+    rig._focus_step(time.monotonic())
+    assert time.monotonic() - t0 < 0.2                                  # the loop did not wait for the link
+    rig._focus_sent_t = 0.0
+    rig.focus_target(65.0)
+    rig._focus_step(time.monotonic())                                   # one write at a time: dropped
+    gate.set()
+    rig._focus_join()
+    assert seen == [("focus", 60.0)]
+    def broken(c):
+        raise OSError("link lost")
+    session.send = broken
+    rig._focus_sent_t = 0.0
+    rig.focus_target(70.0)
+    rig._focus_step(time.monotonic())
+    rig._focus_join()
+    try:
+        rig._focus_step(time.monotonic() + 1.0)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("the failure of the write should be raised in the loop")
+
+
+def test_the_follower_moves_the_ring_while_the_head_is_still_and_only_big_gaps_while_it_moves():
+    rig, device = rig_with(Settings())
+    sent = []
+    session = NS(commands=NS(numeric_focus_move_percent=lambda p: ("focus", p)), send=lambda c: sent.append(c))
+    device.focus = NS(_session=session, percent=lambda: 50.0)
+    rig._focus_ok = True
+    rig._focus_last = 50.0
+    now = time.monotonic()
+    rig._busy_t = now                                                   # the head is moving right now
+    rig._focus_sent_t = now - 1.0
+    rig.focus_target(52.0)                                              # a small gap: waits
+    rig._focus_step(now)
+    rig._focus_join()
+    assert sent == []
+    rig._focus_sent_t = now - 4.0                                       # long since the last move, but the gap is small
+    rig._focus_step(now)
+    rig._focus_join()
+    assert sent == []
+    rig.focus_target(56.0)                                              # a big gap, overdue: closed even while moving
+    rig._focus_step(now)
+    rig._focus_join()
+    assert sent == [("focus", 56.0)]
+    rig._busy_t = now - 1.0                                             # the head has been still for a second
+    rig._focus_sent_t = now - 1.0
+    rig.focus_target(57.0)
+    rig._focus_step(now)
+    rig._focus_join()
+    assert sent[-1] == ("focus", 57.0)
 
 
 if __name__ == "__main__":

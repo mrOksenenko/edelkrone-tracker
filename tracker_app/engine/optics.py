@@ -166,3 +166,12 @@ def zone(lens: Lens, phone_h: float, aspect: float, shift_x: float = 0.0, shift_
     t_h = tan_half(phone_h)
     t_v = t_h / aspect
     return Zone(scale * tan_half(lens.h_fov) / t_h, scale * tan_half(lens.v_fov) / t_v, shift_x, shift_y)
+
+
+def frame_box(z: Zone | None, use: bool = True) -> tuple[float, float, float, float]:
+    """The area that "position in frame" refers to, as fractions of the phone's picture: x, y, width, height.
+
+    The whole picture, or the part the shooting camera records when there is one that fits in it."""
+    if not use or z is None or z.wider:
+        return 0.0, 0.0, 1.0, 1.0
+    return 0.5 + z.shift_x - z.width / 2, 0.5 + z.shift_y - z.height / 2, z.width, z.height

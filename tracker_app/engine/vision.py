@@ -30,6 +30,24 @@ def list_cameras() -> list[dict]:
             for i, d in enumerate(devices)]
 
 
+def lens_state(unique_id: str) -> dict:
+    """What a camera reports about its focus: lensPosition (0 near .. 1 far), the mode, whether it is moving.
+    Each value is a number or a text saying why it is not there. Read-only."""
+    import AVFoundation as AV
+
+    device = AV.AVCaptureDevice.deviceWithUniqueID_(unique_id)
+    out = {}
+    if device is None:
+        return {"error": "camera not found"}
+    for name in ("lensPosition", "focusMode", "isAdjustingFocus"):
+        try:
+            value = getattr(device, name)()
+            out[name] = float(value) if name == "lensPosition" else int(value)
+        except Exception as e:
+            out[name] = f"n/a ({type(e).__name__})"
+    return out
+
+
 class FaceDetector:
     def __init__(self):
         load = lambda n: cv2.CascadeClassifier(cv2.data.haarcascades + n)

@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 import theme
 from draw_tab import DrawTab
-from engine import grouping, optics, vision
+from engine import focus, grouping, optics, telemetry, vision
 from engine.rig import Rig
 from engine.settings import Settings
 from engine.tracking import Tracker
@@ -52,9 +52,14 @@ class Bridge(QObject):
 
 
 class CameraThread(threading.Thread):
-    def __init__(self, index, settings, tracker, rig, bridge):
+    def __init__(self, index, settings, tracker, rig, bridge, recorder=None):
         super().__init__(daemon=True)
         self.index, self.s, self.tracker, self.rig, self.bridge = index, settings, tracker, rig, bridge
+        self.recorder = recorder
+        self.follower = focus.Follower(settings)
+        self.lens = None                # where the phone's own autofocus has put its lens, 0 near .. 1 far
+        self._lens_t, self._lens_logged, self._uid = 0.0, 0, None
+        self.focus_note, self._note_logged = "", ("", 0.0)   # what the follower is doing, in words
         self.running = True
         self.live = False           # a still placeholder is not a picture from the camera
         self.started = time.time()
@@ -66,6 +71,51 @@ class CameraThread(threading.Thread):
         except Exception as e:
             logging.exception("camera thread")
             self.fail(f"Camera error: {type(e).__name__}: {e}")
+
+    def _focus(self, now, view):
+        """The phone's lens position, and the ring position the follower wants."""
+        if self._uid and now - self._lens_t > 0.5:
+            self._lens_t = now
+            try:
+                state = vision.lens_state(self._uid)
+            except Exception as e:
+                state = {"error": str(e)}
+            value = state.get("lensPosition")
+            self.lens = value if isinstance(value, float) else None
+            if self._lens_logged < 40:                  # so that it can be seen what this camera reports
+                self._lens_logged += 1
+                logging.info("camera focus state: %s", state)
+        s = self.s
+        if not s.focus_follow:
+            self.follower.reset()
+            self.focus_note = ""
+            return
+        x, note = None, ""
+        if not self.rig.focus_ready:
+            note = "Learn the lens first."
+        elif not self.rig.armed:
+            note = "Waiting: the ring follows while tracking is on (Start tracking)."
+        elif view.state != "tracking":
+            note = "Nobody is tracked: the ring stays where it is."
+        elif s.focus_source == "lens":
+            x = self.lens
+            note = "" if x else "The phone does not report its focus: use the size of the person."
+        elif self.tracker.size_ok:
+            x = self.tracker.size_frac
+        else:
+            note = "The whole person is not in the picture (cut off by the frame): the ring stays where it is."
+        target = self.follower.update(now, x, s.focus_source)
+        self.rig.head_ahead(max(abs(self.tracker.target_c[0]), abs(self.tracker.target_c[1])))   # the forecast of the head
+        if x is not None and not note:
+            want = focus.percent_for(s, s.focus_source, x)
+            note = focus.problem(s, s.focus_source) or f"Following: person size {x:.2f}, ring should be at {want:.0f} %."
+        if target is not None:
+            self.rig.focus_target(target)
+        self.focus_note = note
+        kind = note.split(":")[0]                          # the reason, not the numbers
+        if kind != self._note_logged[0] or now - self._note_logged[1] > 10.0:
+            self._note_logged = (kind, now)
+            logging.info("focus follow: %s (target %s)", note, None if target is None else round(target, 1))
 
     def fail(self, text):
         if self.running:            # a camera we already let go of has nothing to report
@@ -80,6 +130,10 @@ class CameraThread(threading.Thread):
             self.fail("The camera did not open.\nPress Connect camera to try again.")
             return
         detectors = {}
+        try:
+            self._uid = vision.list_cameras()[self.index]["id"]
+        except Exception:
+            self._uid = None
         previous, changed, fps_t, frames, fps = None, time.time(), time.time(), 0, 0.0
         failures = 0
         while self.running:
@@ -114,9 +168,15 @@ class CameraThread(threading.Thread):
             h, w = image.shape[:2]
             command, view = self.tracker.update(boxes, w, h, now, self.rig.armed, fresh=now - changed < 0.5)
             self.rig.set_command(command)
+            self._focus(now, view)
             frames += 1
             if now - fps_t >= 1.0:
                 fps, frames, fps_t = frames / (now - fps_t), 0, now
+            if self.recorder is not None and self.recorder.active:      # what the tracker wanted, before the switches
+                self.recorder.row(view.state, len(boxes), view.err,
+                                  (command.pan * (-1 if self.s.invert_pan else 1),
+                                   command.tilt * (-1 if self.s.invert_tilt else 1), command.slide),
+                                  self.rig.pose_now(), fps)
             if not self.pending:
                 self.pending = True
                 self.bridge.frame.emit(image, boxes, view, fps)
@@ -137,6 +197,7 @@ class Preview(QWidget):
         self.armed = False
         self.message = NO_CAMERA
         self.zone = None                 # (shooting camera's Lens, phone's horizontal angle, caption)
+        self.frame = (0.0, 0.0, 1.0, 1.0)    # area that "position in frame" refers to: x, y, w, h of the picture
         self.adjust = False              # the zone can be dragged and resized
         self._drag = None
         self.setMouseTracking(True)
@@ -170,11 +231,13 @@ class Preview(QWidget):
         k = r.width() / (self.image.width() if self.image else 16)
 
         self._paint_zone(p, r)
+        fx, fy, fw, fh = self.frame
+        area = QRectF(r.x() + r.width() * fx, r.y() + r.height() * fy, r.width() * fw, r.height() * fh)
         if self.s.show_thirds:
             p.setPen(QPen(QColor(255, 255, 255, 60), 1, Qt.DashLine))
             for f in (1 / 3, 2 / 3):
-                p.drawLine(QPointF(r.x() + r.width() * f, r.top()), QPointF(r.x() + r.width() * f, r.bottom()))
-                p.drawLine(QPointF(r.left(), r.y() + r.height() * f), QPointF(r.right(), r.y() + r.height() * f))
+                p.drawLine(QPointF(area.x() + area.width() * f, area.top()), QPointF(area.x() + area.width() * f, area.bottom()))
+                p.drawLine(QPointF(area.left(), area.y() + area.height() * f), QPointF(area.right(), area.y() + area.height() * f))
 
         chosen = self.view.box if self.view else None
         for b in self.boxes:
@@ -188,7 +251,7 @@ class Preview(QWidget):
             p.drawEllipse(QPointF(r.x() + self.view.point[0] * k, r.y() + self.view.point[1] * k), 5, 5)
 
         if self.image and not self.message:
-            c = QPointF(r.x() + r.width() * self.s.target_x, r.y() + r.height() * self.s.target_y)
+            c = QPointF(area.x() + area.width() * self.s.target_x, area.y() + area.height() * self.s.target_y)
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(theme.BLUE), 2))
             p.drawEllipse(c, 16, 16)
@@ -335,7 +398,9 @@ class Preview(QWidget):
             return
         r = self._rect()
         if event.button() == Qt.LeftButton and r.contains(event.position()):
-            self.aim.emit((event.position().x() - r.x()) / r.width(), (event.position().y() - r.y()) / r.height())
+            fx, fy, fw, fh = self.frame
+            self.aim.emit(((event.position().x() - r.x()) / r.width() - fx) / fw,
+                          ((event.position().y() - r.y()) / r.height() - fy) / fh)
 
 
 class Window(QMainWindow):
@@ -346,6 +411,9 @@ class Window(QMainWindow):
         self.bridge = Bridge()
         self.rig = Rig(settings, emit=lambda kind, data=None: self.bridge.rig.emit(kind, data))
         self.tracker = Tracker(settings)
+        self.recorder = telemetry.Recorder()
+        self.focus_pct = None
+        self.frame_aspect = 16 / 9
         self.camera = None
         self.camera_id = None                    # the one that is open now
         self.camera_info = None                  # its entry of vision.list_cameras (name, model)
@@ -385,6 +453,18 @@ class Window(QMainWindow):
         self.framing = theme.Segmented([f"{name}  ({i + 1})" for i, (name, _) in enumerate(FRAMING)])
         self.framing.chosen.connect(self.frame_subject)
         left.addWidget(self.framing)
+        self.slide_mode = QWidget()                 # only while a slider is connected
+        mode_row = QHBoxLayout(self.slide_mode)
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(12)
+        self.slide_mode_title = theme.label("Slider in tracking")
+        mode_row.addWidget(self.slide_mode_title)
+        self.slide_choice = theme.Segmented(["Follows the person", "Stays where it is"])
+        self.slide_choice.select(0 if settings.slide_follow else 1)
+        self.slide_choice.chosen.connect(lambda i: self.set_slide_follow(i == 0))
+        mode_row.addWidget(self.slide_choice, 1)
+        self.slide_mode.setVisible(False)
+        left.addWidget(self.slide_mode)
         left.addWidget(self._manual_panel())
 
         buttons = QHBoxLayout()
@@ -576,7 +656,15 @@ class Window(QMainWindow):
         lost.add(self.slider("Keep turning after it for, s", "follow_time", 0, 6, 0.5))
         lost.add(self.slider("Search speed", "search_speed", 0.05, 0.6, 0.05))
         lost.add(self.slider("Search for, s", "search_time", 5, 120, 5))
-        return self._page(what, where, lost)
+        data = theme.Card("Tracking data", "Every tracking session is written to a file: where the person was, "
+                                           "what the head was told, how it moved. The report says how well it "
+                                           "followed and whether pan and tilt turn the right way.")
+        data.add(self.check("Record the data while tracking", "record_data"))
+        self.report_button = data.add(theme.button("Report on the last session", on_click=self.show_report))
+        self.report_button.setEnabled(telemetry.latest() is not None)
+        data.add(theme.label(f"Files: {telemetry.FOLDER}  (the last {telemetry.KEEP} are kept)", "muted", wrap=True))
+        data.add(theme.button("Learn the head from the last session", on_click=self.learn_head))
+        return self._page(what, where, lost, data)
 
     def _motion_tab(self):
         presets = theme.Card("Preset")
@@ -596,14 +684,45 @@ class Window(QMainWindow):
             w = feel.add(self.slider(text, key, lo, hi, step))
             w.setToolTip(tip)
 
+        manual = theme.Card("Manual sticks")
+        manual.add(self.slider("Head speed with a stick all the way", "hand_speed", 0.05, 1.0, 0.05))
         limits = theme.Card("Travel limits", "Measured from where tracking was switched on.")
         limits.add(self.slider("Pan, degrees", "pan_range", 10, 170, 5))
         limits.add(self.slider("Tilt, degrees", "tilt_range", 5, 60, 5))
-        return self._page(presets, feel, limits)
+        model = theme.Card("Head model", "The head answers about half a second late. With the model the tracker knows "
+                                         "what it already told the head, so it stops on the spot instead of "
+                                         "running past it, and takes on the speed of a walker. Damping and "
+                                         "Look ahead are for the model being off.")
+        model.add(self.check("Allow for the head's delay (recommended)", "head_model"))
+        for text, key, lo, hi, step, tip in (
+            ("Head speed at full command, deg/s", "head_dps", 3.0, 40.0, 0.5, "How fast the head really turns."),
+            ("Delay of the head, s", "head_delay", 0.0, 1.2, 0.05, "From a command to the picture moving."),
+            ("Time to get up to speed, s", "head_lag", 0.05, 1.5, 0.05, "How softly the head takes up a command."),
+            ("Follow the subject's speed", "follow_path", 0.0, 1.0, 0.05, "How much of a walker's speed the head takes "
+                                                                          "on at once, before an offset builds up."),
+        ):
+            model.add(self.slider(text, key, lo, hi, step)).setToolTip(tip)
+        quality = theme.Card("Smooth and sure", "Make up for the delay of the picture and move like an operator. "
+                                                "Try one at a time; the tracking report shows what helped.")
+        for text, key, lo, hi, step, tip in (
+            ("Look ahead, s", "lead_time", 0.0, 0.4, 0.02, "Aims this far ahead of a person who speeds up or slows "
+                                                             "down. The picture is late, the head is late."),
+            ("Lag fix", "lag_fix", 0.0, 1.0, 0.05, "Takes out the steady offset behind a person who walks. Too "
+                                                  "much makes the head swing."),
+            ("Acceleration limit (10 = none)", "max_accel", 0.5, 10.0, 0.5, "How fast the head may change its speed, "
+                                                                          "per second. Low: slow, even starts and stops."),
+            ("Space in front of a walker", "lead_room", 0.0, 0.2, 0.01, "The person is held a little behind their "
+                                                                         "direction of travel, as a camera operator does."),
+        ):
+            quality.add(self.slider(text, key, lo, hi, step)).setToolTip(tip)
+        quality.row(theme.button("Cinematic", on_click=lambda: self.cinematic(True)),
+                    theme.button("Plain", on_click=lambda: self.cinematic(False)))
+        return self._page(presets, feel, model, quality, manual, limits)
 
     def _slider_tab(self):
         follow = theme.Card("Follow distance")
-        follow.add(self.check("Drive the slider to keep the distance", "slide_follow"))
+        self.slide_follow_row = follow.add(self.check("Drive the slider to keep the distance", "slide_follow"))
+        self.slide_follow_row.toggled.connect(lambda on: self.set_slide_follow(on, from_switch=True))
         follow.add(theme.button("Remember the current distance", on_click=self.tracker.reset_distance))
         follow.add(self.slider("Slider speed", "slide_speed", 0.05, 1.0, 0.05))
         follow.add(self.slider("React to a size change of", "slide_deadzone", 0.03, 0.3, 0.01))
@@ -640,11 +759,65 @@ class Window(QMainWindow):
         self.focus_value.setButtonSymbols(QDoubleSpinBox.NoButtons)
         self.focus_group.row(self.focus_value, theme.button(
             "Move focus", "primary", lambda: self.rig.focus_to(self.focus_value.value())))
+        self.focus_status = self.focus_group.add(theme.label("Ring position: not known yet.", "muted", wrap=True))
+        self.focus_beat = QTimer(self)                 # repeats the order while a button is held
+        self.focus_beat.timeout.connect(lambda: self.rig.focus_hand(self.focus_held))
+        self.focus_held = 0
+        down, up = theme.button("◀  Ring −"), theme.button("Ring +  ▶")
+        for direction, b in ((-1, down), (1, up)):
+            b.pressed.connect(lambda d=direction: self.hold_focus(d))
+            b.released.connect(lambda: self.hold_focus(0))
+        self.focus_group.row(down, up)
+
+        ends = theme.Card("Ends of the ring", "Turn the ring to the closest focus (macro) and press the first "
+                                              "button, then to infinity and press the second. The motor will "
+                                              "not follow past them.")
+        self.macro_button = theme.button("This is macro", on_click=lambda: self.focus_end("macro"))
+        self.inf_button = theme.button("This is infinity", on_click=lambda: self.focus_end("inf"))
+        ends.row(self.macro_button, self.inf_button)
+        self.ends_label = ends.add(theme.label("", "muted", wrap=True))
+        ends.add(theme.button("Forget the ends", on_click=self.forget_ends))
+
+        marks = theme.Card("Subjects in focus", "Put a person at some distance, turn the ring until they are "
+                                                "sharp and press the button. Do it again at another distance "
+                                                "(or mark infinity above and do it once). The iPhone's own "
+                                                "focus is stored too.")
+        self.look_label = marks.add(theme.label("Nobody in the picture.", "muted", wrap=True))
+        self.focus_dist = QDoubleSpinBox()
+        self.focus_dist.setLocale(QLocale(QLocale.English))
+        self.focus_dist.setDecimals(2)
+        self.focus_dist.setRange(0, 100)
+        self.focus_dist.setSuffix(" m  (0 = not known)")
+        self.focus_dist.setButtonSymbols(QDoubleSpinBox.NoButtons)
+        marks.add(self.focus_dist)
+        marks.add(theme.button("The subject is in focus now", "primary", self.mark_focus))
+        self.mark_list = QListWidget()
+        self.mark_list.setFixedHeight(120)
+        self.mark_list.setFocusPolicy(Qt.NoFocus)
+        marks.add(self.mark_list)
+        marks.row(theme.button("Delete the chosen mark", on_click=self.delete_mark),
+                  theme.button("Clear all", on_click=self.clear_marks))
+
+        follow = theme.Card("Focus follows the person", "While a person is tracked, the ring is turned to where "
+                                                        "their size (or the iPhone's focus) says they are. "
+                                                        "It works while tracking is on; Stop ends it.")
+        self.focus_follow_row = follow.add(self.check("Follow the person with the focus", "focus_follow"))
+        self.focus_follow_row.toggled.connect(lambda _: self.refresh_focus())
+        self.focus_source = theme.Segmented(["Size of the person", "iPhone focus"])
+        self.focus_source.select(1 if self.s.focus_source == "lens" else 0)
+        self.focus_source.chosen.connect(self.set_focus_source)
+        follow.add(self.focus_source)
+        follow.add(self.slider("Smoothing, s", "focus_smooth", 0.0, 2.0, 0.1))
+        follow.add(self.slider("Aim ahead, s", "focus_lead", 0.0, 2.0, 0.1))
+        follow.add(self.slider("Ignore changes smaller than, %", "focus_deadband", 0.2, 3.0, 0.1))
+        self.follow_label = follow.add(theme.label("", "muted", wrap=True))
+        self.refresh_focus()
 
         self.laser_group = theme.Card("Laser", "Uses an internal SDK command, not officially supported. "
                                                "Distance cannot be read. Do not point it at eyes.")
         self.laser_button = self.laser_group.add(theme.button("Turn on for 10 seconds", on_click=self.laser))
-        return self._page(self.focus_group, self.laser_group)
+        self.focus_cards = (self.focus_group, ends, marks, follow)
+        return self._page(self.focus_group, ends, marks, follow, self.laser_group)
 
     # ---- small controls ----------------------------------------------------
 
@@ -682,6 +855,13 @@ class Window(QMainWindow):
         self.sliders[key] = (s, lo, step)
         return w
 
+    def cinematic(self, on):
+        """Unhurried starts and stops, a little space in front of a walker; Plain goes back to neutral."""
+        for key, value in (("max_accel", 2.0 if on else 10.0), ("lead_room", 0.06 if on else 0.0),
+                           ("smoothness", 0.3 if on else 0.15), ("lead_time", 0.1)):
+            s, lo, step = self.sliders[key]
+            s.setValue(round((value - lo) / step))
+
     def preset(self, max_speed, response, smoothness, deadzone):
         for key, value in (("max_speed", max_speed), ("response", response),
                            ("smoothness", smoothness), ("deadzone", deadzone)):
@@ -702,8 +882,159 @@ class Window(QMainWindow):
         self.framing.select(0 if near(tx, 1 / 3) else 2 if near(tx, 2 / 3)
                             else 1 if near(tx, 0.5) and near(ty, 0.5) else -1)
         if hasattr(self, "target_label"):
-            self.target_label.setText(f"Now: {tx:.0%} across, {ty:.0%} down")
+            of = "" if self.preview.frame == (0.0, 0.0, 1.0, 1.0) else " of the camera's frame"
+            self.target_label.setText(f"Now: {tx:.0%} across, {ty:.0%} down{of}")
         self.preview.update()
+
+    # ---- focus ---------------------------------------------------------------
+
+    def hold_focus(self, direction):
+        self.focus_held = direction
+        if direction:
+            self.rig.focus_hand(direction)
+            self.focus_beat.start(100)
+        else:
+            self.focus_beat.stop()
+            self.rig.focus_hand(0)
+
+    def current_look(self):
+        """What the subject looks like now: (size in the picture, the phone's lens position)."""
+        size = self.tracker.size_frac if self.tracker.size_ok else None
+        lens = self.camera.lens if self.camera else None
+        return size, lens
+
+    def set_focus_source(self, index):
+        self.s.focus_source = "lens" if index else "size"
+        self.focus_source.select(index)
+        self.refresh_focus()
+
+    def mark_focus(self):
+        size, lens = self.current_look()
+        if size is None and lens is None:
+            QMessageBox.information(self, "Subject in focus", "Nobody is tracked, and the phone says nothing about "
+                                    "its focus. Connect the camera and let it see the person (the whole body, not "
+                                    "cut off by the frame).")
+            return
+        if not self.rig.focus_ready:
+            self.say("Learn the lens first.")
+            return
+        self.pending_look = (size, lens, self.focus_dist.value() or None)
+        self.rig.focus_read("mark")
+
+    def focus_end(self, which):
+        if not self.rig.focus_ready:
+            self.say("Learn the lens first.")
+            return
+        self.rig.focus_read(which)
+
+    def on_focus_read(self, name, percent):
+        if name == "mark":
+            size, lens, dist = getattr(self, "pending_look", (None, None, None))
+            self.s.focus_marks = [*self.s.focus_marks, focus.Mark(percent, size or 0.0, lens, dist).to_dict()]
+            self.say(f"Marked: ring at {percent:.0f} %.")
+        elif name == "macro":
+            self.s.focus_macro_pct = percent
+        elif name == "inf":
+            self.s.focus_inf_pct = percent
+        self.s.save()
+        self.refresh_focus()
+
+    def forget_ends(self):
+        self.s.focus_macro_pct = self.s.focus_inf_pct = None
+        self.s.save()
+        self.refresh_focus()
+
+    def delete_mark(self):
+        row = self.mark_list.currentRow()
+        if 0 <= row < len(self.s.focus_marks):
+            self.s.focus_marks = [m for i, m in enumerate(self.s.focus_marks) if i != row]
+            self.s.save()
+            self.refresh_focus()
+
+    def clear_marks(self):
+        self.s.focus_marks = []
+        self.s.save()
+        self.refresh_focus()
+
+    def refresh_focus(self):
+        s = self.s
+        fmt = lambda v: "not marked" if v is None else f"{v:.0f} %"
+        self.ends_label.setText(f"Macro: {fmt(s.focus_macro_pct)}   ·   infinity: {fmt(s.focus_inf_pct)}")
+        self.mark_list.clear()
+        for m in focus.marks_of(s):
+            text = f"ring {m.percent:.0f} %"
+            if m.size:
+                text += f"  ·  size {m.size:.2f}"
+            if m.lens is not None:
+                text += f"  ·  phone lens {m.lens:.2f}"
+            if m.distance:
+                text += f"  ·  {m.distance:g} m"
+            self.mark_list.addItem(text)
+        why = focus.problem(s, s.focus_source)
+        if not self.rig.focus_ready:
+            note = "Learn the lens first (Focus motor, above)."
+        elif why:
+            note = why
+        elif s.focus_follow:
+            note = "Following: the ring is turned while a person is tracked."
+        else:
+            note = "The marks are enough. Switch the following on."
+        self.follow_label.setText(note)
+
+    def update_look(self):
+        size, lens = self.current_look()
+        parts = [f"size {size:.2f} of the picture" if size else "no whole person in the picture"]
+        if lens is not None:
+            parts.append(f"phone lens {lens:.2f}")
+        self.look_label.setText("Now: " + "  ·  ".join(parts))
+        if self.s.focus_follow and self.camera is not None and self.camera.focus_note:
+            ring = "" if self.focus_pct is None else f"  Ring now: {self.focus_pct:.0f} %."
+            self.follow_label.setText(self.camera.focus_note + ring)
+
+    def set_slide_follow(self, on, from_switch=False):
+        """Does the slider (or the boom) take part in tracking? Off: only the head follows the person."""
+        self.s.slide_follow = on
+        self.slide_choice.select(0 if on else 1)
+        if not from_switch:
+            row = self.slide_follow_row.switch
+            row.blockSignals(True)
+            row.setChecked(on)
+            row.blockSignals(False)
+        self.tracker.reset_distance()
+        self.say("The slider follows the person." if on else "The slider stays where it is; only the head follows.")
+
+    def learn_head(self):
+        """Put the delay, the lag and the speed measured in the last session into the head model."""
+        path = telemetry.latest()
+        if path is None or self.recorder.active:
+            self.say("Stop tracking first: the head is learned from a finished session.")
+            return
+        try:
+            head = telemetry.head_response(telemetry.load(path))
+        except Exception:
+            logging.exception("learn head")
+            head = None
+        if not head or not any(k in head for k in ("pan", "tilt")):
+            QMessageBox.information(self, "Learn the head", "That session has too little movement to tell. Track "
+                                    "someone who walks about for half a minute and try again.")
+            return
+        speeds = [head[k] for k in ("pan", "tilt") if k in head]
+        for key, value in (("head_dps", sum(speeds) / len(speeds)), ("head_delay", head["delay"]), ("head_lag", head["lag"])):
+            slider, lo, step = self.sliders[key]
+            slider.setValue(round((value - lo) / step))
+        self.say(f"Head model: {self.s.head_delay:.2f} s delay, {self.s.head_lag:.2f} s lag, {self.s.head_dps:.0f} deg/s.")
+
+    def show_report(self):
+        path = self.recorder.path if self.recorder.path and not self.recorder.active else telemetry.latest()
+        if path is None or self.recorder.active:
+            self.say("Stop tracking first: the report is about a finished session.")
+            return
+        try:
+            text = telemetry.report(path)
+        except Exception as e:
+            logging.exception("report")
+            text = f"The report could not be made: {type(e).__name__}: {e}"
+        QMessageBox.information(self, "Tracking report", text)
 
     def change_mode(self, _):
         self.stop_all()
@@ -714,8 +1045,17 @@ class Window(QMainWindow):
         """Recomputes the safety zone: the shooting camera's lens against the phone's view."""
         info = self.camera_info or self.camera_box.currentData() or {}
         image = self.preview.image
-        lens, phone_h = self.safety_tab.refresh(info.get("model"), image.width() / image.height() if image else 16 / 9)
+        self.frame_aspect = image.width() / image.height() if image else 16 / 9
+        lens, phone_h = self.safety_tab.refresh(info.get("model"), self.frame_aspect)
         self.preview.zone = (lens, phone_h, self.safety_tab.caption()) if lens.valid and phone_h > 0 else None
+        z = None
+        if self.s.zone_on and lens.valid and phone_h > 0:
+            z = optics.zone(lens, phone_h, self.frame_aspect, self.s.zone_shift_x / 100, -self.s.zone_shift_y / 100,
+                            self.s.zone_scale)
+        self.preview.frame = self.tracker.frame = optics.frame_box(z, self.s.frame_in_zone)
+        if phone_h > 0:         # half the picture in degrees: the head model works in degrees
+            half = math.radians(phone_h) / 2
+            self.tracker.half = (phone_h / 2, math.degrees(math.atan(math.tan(half) / self.frame_aspect)))
         if self.preview.adjust and not self.preview.zone_shown():
             self.safety_tab.set_adjusting(False)
         self.preview.update()
@@ -777,7 +1117,7 @@ class Window(QMainWindow):
         logging.info("camera connect: %s", camera["name"])
         self.preview.message = "Opening the camera…"
         self.preview.update()
-        self.camera = CameraThread(camera["index"], self.s, self.tracker, self.rig, self.bridge)
+        self.camera = CameraThread(camera["index"], self.s, self.tracker, self.rig, self.bridge, self.recorder)
         self.camera.name = camera["name"]
         self.camera.start()
         self.camera_disconnect.setEnabled(True)
@@ -844,6 +1184,7 @@ class Window(QMainWindow):
 
     def stop_all(self):
         self.hold_slide(0)
+        self.hold_focus(0)
         for stick in (self.pan_stick, self.tilt_stick):
             stick.release()
         self.rig.stop()
@@ -885,6 +1226,9 @@ class Window(QMainWindow):
         self.camera.pending = False
         self.preview.armed = self.rig.armed
         self.preview.show_frame(image, boxes, view)
+        self.update_look()
+        if abs(image.shape[1] / image.shape[0] - self.frame_aspect) > 0.01:      # the first picture, or another shape
+            self.update_zone()
         if not self.camera.live and time.time() - self.camera.started > WAIT_HINT_AFTER:
             self.preview.message = NOT_LIVE + ("\n\n" + SONY_HINT if "Sony" in self.camera.name else "")
         if self.rig.armed:
@@ -922,6 +1266,12 @@ class Window(QMainWindow):
         elif kind == "armed":
             self.arm_button.setText("Pause tracking  (T)" if data else "Start tracking  (T)")
             self.preview.armed = data
+            if data and self.s.record_data:
+                path = self.recorder.start(self.s)
+                logging.info("tracking record: %s", path)
+            elif not data and self.recorder.active:
+                self.recorder.stop()
+                self.report_button.setEnabled(True)
         elif kind == "keys":
             self.keys_card.on_progress(data)
         elif kind == "keys_done":
@@ -937,8 +1287,17 @@ class Window(QMainWindow):
             self.say(f"Slider limits: {data[0]} … {data[1]} cm")
             self.keys_card.refresh_list()
         elif kind == "focus":
+            self.focus_pct = data
             self.focus_value.setValue(data)
+            self.focus_status.setText(f"Ring position: {data:.0f} %")
+            self.refresh_focus()
             self.say(f"Focus: {data:.0f} %")
+        elif kind == "focus_pos":
+            self.focus_pct = data
+            self.focus_status.setText(f"Ring position: {data:.0f} %")
+            self.refresh_focus()
+        elif kind == "focus_read":
+            self.on_focus_read(*data)
         elif kind == "laser":
             self.say("Laser on" if data else "Laser off")
         elif kind == "draw":
@@ -992,16 +1351,20 @@ class Window(QMainWindow):
         self.slider_page.setEnabled("slide" in axes)
         crane = bool(info and self.is_crane(info))
         self.slide_row.setVisible("slide" in axes)
+        self.slide_mode.setVisible("slide" in axes)
+        self.slide_mode_title.setText("Boom in tracking" if crane else "Slider in tracking")
         self.slide_title.setText("Boom" if crane else "Slider")
         self.slide_minus.setText("▼  Down" if crane else "◀  Toward subject")
         self.slide_plus.setText("▲  Up" if crane else "Away from subject  ▶")
 
-        self.focus_group.setEnabled(bool(info and info["focus"]))
+        for card in self.focus_cards:
+            card.setEnabled(bool(info and info["focus"]))
         self.laser_group.setEnabled(bool(info and info["laser"]))
         self.draw_tab.set_device(info)
 
     def closeEvent(self, event):
         self.stop_all()
+        self.recorder.stop()
         if self.camera:
             self.camera.running = False
             self.camera.join(timeout=3.0)

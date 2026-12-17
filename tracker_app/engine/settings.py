@@ -40,8 +40,31 @@ class Settings:
     invert_slide: bool = False
     slide_min: float | None = None       # absolute cm; None = +-5 cm around where it was connected
     slide_max: float | None = None
+    hand_speed: float = 0.35             # head speed with a manual stick pushed all the way
     slide_hand_speed: float = 0.3        # the slider buttons in the window
     invert_slide_hand: bool = False      # swaps what they do: for a jib, which way is up
+    # tracking quality
+    frame_in_zone: bool = True           # "position in frame" refers to what the shooting camera records
+    focus_marks: list = field(default_factory=list)   # subjects in focus: ring %, size in the picture, phone lens
+    focus_inf_pct: float | None = None   # ring position of infinity, marked by hand
+    focus_macro_pct: float | None = None  # ring position of the closest focus
+    focus_follow: bool = False           # the ring follows the person
+    focus_source: str = "size"           # what tells the distance: "size" of the person or the phone's "lens"
+    focus_defaults: int = 3              # which defaults of the focus follower were applied to a saved file
+    focus_smooth: float = 1.0            # s: smoothing of the target ring position
+    focus_deadband: float = 0.5          # percent: smaller changes are not sent
+    focus_lead: float = 0.7              # s: the ring is aimed this far ahead, along the trend of the person's size
+    focus_max_rate: float = 40.0         # percent per second the target may move at most
+    head_model: bool = True              # allow for what the head was already told and has not done yet
+    head_dps: float = 13.0               # deg/s the head turns at full command (measured on the HeadPLUS)
+    head_delay: float = 0.5              # s from a command to the head moving, as the picture shows it
+    head_lag: float = 0.5                # s the head takes to get up to speed
+    follow_path: float = 0.8             # how much of the subject's own speed the head takes on at once
+    lead_time: float = 0.10              # s: aim this far ahead of a moving subject, to make up for the delay
+    lag_fix: float = 0.3                 # takes out the steady lag behind a walking subject (0 = off)
+    max_accel: float = 10.0              # head acceleration limit, speed per second; 10 = no limit
+    lead_room: float = 0.0               # fraction of the frame: space left in the direction of travel
+    record_data: bool = True             # write the numbers of every tracking session to a file
     # slider keypoints
     key_points: list[float] = field(default_factory=list)    # cm, in the order of travel
     key_mode: str = "once"               # "once" | "loop" | "pingpong"
@@ -86,4 +109,7 @@ class Settings:
         except (OSError, ValueError):
             return cls()
         known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        if known.get("focus_defaults", 0) < 3:        # an older file: the steadier follower, and the size of the person
+            for key in ("focus_smooth", "focus_deadband", "focus_source"):     # (the phone does not report its focus)
+                known.pop(key, None)
         return cls(**known)
