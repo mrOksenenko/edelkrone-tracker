@@ -4,6 +4,7 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_sub
 datas, binaries, hidden = collect_all("edelkrone")
 hidden += collect_submodules("bleak.backends.corebluetooth")
 datas += collect_data_files("cv2", includes=["data/*.xml"])
+datas += [("models", "models")]
 hidden += ["Vision", "AVFoundation", "Quartz", "objc"]
 
 a = Analysis(["app.py"], pathex=["."], datas=datas, binaries=binaries, hiddenimports=hidden,

@@ -116,6 +116,65 @@ class ObjectTracker:
             return [(r.origin.x * w, (1 - r.origin.y - r.size.height) * h, r.size.width * w, r.size.height * h)]
 
 
+VIT_MODEL = "object_tracking_vittrack_2023sep.onnx"
+
+
+def vit_model_path():
+    """Where the ViT tracker's model file is: next to the code, or in the app bundle. None if it is not there."""
+    import os
+    import sys
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    roots = [os.path.join(os.path.dirname(here), "models"), os.path.join(getattr(sys, "_MEIPASS", ""), "models")]
+    for root in roots:
+        path = os.path.join(root, VIT_MODEL)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+class VitTracker:
+    """OpenCV's TrackerVit (a small vision transformer): follows a patch picked by hand, copes better than
+    Apple's with a change of size and with a turning object. Same interface as ObjectTracker."""
+
+    LOST_BELOW = 0.35
+
+    def __init__(self):
+        path = vit_model_path()
+        if path is None:
+            raise FileNotFoundError(f"the model file {VIT_MODEL} is not in the models folder")
+        self.path = path
+        self.tracker = None
+
+    def start(self, frame_size, box):
+        self._box = box
+        self.tracker = None
+        self._pending = True
+
+    def clear(self):
+        self.tracker = None
+        self._pending = False
+
+    def _make(self, frame):
+        params = cv2.TrackerVit_Params()
+        params.net = self.path
+        tracker = cv2.TrackerVit_create(params)
+        tracker.init(frame, tuple(int(round(v)) for v in self._box))
+        self.tracker = tracker
+
+    def __call__(self, frame):
+        if getattr(self, "_pending", False):
+            self._pending = False
+            self._make(frame)
+        if self.tracker is None:
+            return []
+        ok, box = self.tracker.update(frame)
+        if not ok or self.tracker.getTrackingScore() < self.LOST_BELOW:
+            self.tracker = None                       # lost: it has to be shown again
+            return []
+        return [tuple(float(v) for v in box)]
+
+
 class PersonDetector:
     """Apple's Vision framework: whole people, from any side, no model download."""
 

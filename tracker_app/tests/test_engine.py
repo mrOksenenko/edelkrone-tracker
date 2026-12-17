@@ -1592,6 +1592,40 @@ def test_the_safety_zone_can_still_be_adjusted_in_object_mode_and_the_box_is_dra
     assert len(got) == 1 and got[0][2] > 100 and got[0][3] > 50
 
 
+def test_the_vit_tracker_needs_its_model_file_and_follows_a_patch_when_it_is_there():
+    import cv2
+    import numpy as np
+    from engine import vision
+    if vision.vit_model_path() is None:
+        try:
+            vision.VitTracker()
+        except FileNotFoundError as e:
+            assert vision.VIT_MODEL in str(e)
+        else:
+            raise AssertionError("a missing model file must be reported")
+        return
+    rng = np.random.default_rng(3)
+    ground = cv2.GaussianBlur(rng.integers(60, 120, (720, 1280, 3), dtype=np.uint8), (0, 0), 6)
+    patch = rng.integers(0, 255, (120, 90, 3), dtype=np.uint8)
+
+    def frame(x, y, with_patch=True):
+        img = ground.copy()
+        if with_patch:
+            img[y:y + 120, x:x + 90] = patch
+        return img
+    tracker = vision.VitTracker()
+    assert tracker(frame(300, 200)) == []
+    tracker.start((1280, 720), (300, 200, 90, 120))
+    x = 300
+    for _ in range(10):
+        x += 12
+        boxes = tracker(frame(x, 200))
+    assert len(boxes) == 1 and abs((boxes[0][0] + boxes[0][2] / 2) - (x + 45)) < 25, boxes
+    for _ in range(3):
+        boxes = tracker(frame(0, 0, with_patch=False))
+    assert boxes == [] and tracker.tracker is None
+
+
 if __name__ == "__main__":
     failed = 0
     for name, test in list(globals().items()):

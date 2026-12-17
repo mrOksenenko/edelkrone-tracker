@@ -35,6 +35,10 @@ Under *What to follow* (main page) choose **Object**, then drag a box round the 
 a bag, a product, a car). The app keeps to what is inside the box with Apple's Vision tracker, which needs no
 model and knows no names; when it loses the thing it says "nobody" and the box has to be drawn again. The head
 holds the middle of the box, and the slider and the focus ring use the box's height as the size, like a person's.
+Two trackers: *Apple Vision* (nothing to install) and *ViT* (OpenCV's TrackerVit: copes better when the object
+turns or changes size). ViT needs the model file `tracker_app/models/object_tracking_vittrack_2023sep.onnx` (from the
+OpenCV Zoo, `models/object_tracking_vittrack`); the build puts it into the app. Without the file the app says so
+and uses Apple Vision.
 A focus map made with a person does not fit an object: mark the points again with the object in the picture.
 
 ## Safety zone

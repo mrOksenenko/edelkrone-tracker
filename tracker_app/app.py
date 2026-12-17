@@ -143,18 +143,28 @@ class CameraThread(threading.Thread):
                 self.fail(LOST_CAMERA)
                 break
             mode = self.s.mode
-            if mode not in detectors:
+            key = (mode, self.s.object_tracker) if mode == "object" else mode
+            if key not in detectors:
                 try:
-                    detectors[mode] = (vision.PersonDetector() if mode == "person" else
-                                       vision.ObjectTracker() if mode == "object" else vision.FaceDetector())
+                    if mode == "object" and self.s.object_tracker == "vit":
+                        try:
+                            detectors[key] = vision.VitTracker()
+                        except Exception as e:                  # no model file: the Apple tracker does it
+                            logging.info("ViT tracker not available (%s): using Apple Vision", e)
+                            self.bridge.rig.emit("say", f"ViT tracker is not available ({e}): using Apple Vision.")
+                            self.s.object_tracker = "vision"
+                            key = (mode, "vision")
+                    if key not in detectors:
+                        detectors[key] = (vision.PersonDetector() if mode == "person" else
+                                          vision.ObjectTracker() if mode == "object" else vision.FaceDetector())
                 except Exception as e:
                     self.fail(f"The detector failed to start: {e}")
                     break
             h, w = image.shape[:2]
             chosen, self.chosen = self.chosen, None
             if chosen is not None and mode == "object":
-                detectors[mode].start((w, h), chosen)
-            boxes = detectors[mode](image)
+                detectors[key].start((w, h), chosen)
+            boxes = detectors[key](image)
             command, view = self.tracker.update(boxes, w, h, now, self.rig.armed, fresh=now - changed < 0.5)
             self.rig.set_command(command)
             self._focus(now, view)
@@ -656,6 +666,12 @@ class Window(QMainWindow):
         self.preview.drawing = self.s.mode == "object"
         self.mode_box.currentIndexChanged.connect(self.change_mode)
         what.add(self.mode_box)
+        self.tracker_box = QComboBox()
+        self.tracker_box.addItem("Object tracker: Apple Vision (fast, any object)", "vision")
+        self.tracker_box.addItem("Object tracker: ViT (better when the object turns or changes size)", "vit")
+        self.tracker_box.setCurrentIndex(self.tracker_box.findData(self.s.object_tracker))
+        self.tracker_box.currentIndexChanged.connect(self.change_object_tracker)
+        what.add(self.tracker_box)
         what.add(theme.label("Point on the body to hold", "muted"))
         self.body_box = QComboBox()
         for text, value in (("Head", 0.1), ("Shoulders", 0.22), ("Chest", 0.28), ("Body center", 0.5)):
@@ -1177,6 +1193,14 @@ class Window(QMainWindow):
         self.preview.setCursor(Qt.CrossCursor)
         self.tracker.reset()
 
+    def change_object_tracker(self, _):
+        self.s.object_tracker = self.tracker_box.currentData()
+        if self.s.object_tracker == "vit" and vision.vit_model_path() is None:
+            self.say(f"The ViT model file ({vision.VIT_MODEL}) is not in tracker_app/models: Apple Vision is used until it is.")
+        self.stop_all()
+        self.tracker.reset()
+        self.say("Draw the box round the object again.")
+
     def select_object(self, x, y, w, h):
         if self.camera is None:
             return
@@ -1465,6 +1489,9 @@ class Window(QMainWindow):
             self.scan_button.setEnabled(not busy)
             self.connect_button.setEnabled(not busy)
             self.scan_button.setText("Scanning…" if data == "scan" else "Scan")
+        elif kind == "say":
+            self.say(str(data))
+            self.tracker_box.setCurrentIndex(self.tracker_box.findData(self.s.object_tracker))
         elif kind == "error":
             text = str(data)
             if "could not start the scan" in text:

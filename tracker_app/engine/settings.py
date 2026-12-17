@@ -12,6 +12,7 @@ PATH = Path.home() / "Library/Application Support/edelkrone Tracker/settings.jso
 @dataclass
 class Settings:
     # tracking
+    object_tracker: str = "vision"       # "vision" (Apple) | "vit" (OpenCV TrackerVit, needs its model file)
     mode: str = "person"                 # "person" | "face"
     body_point: float = 0.22             # person mode: aim point, fraction of body height from the top
     target_x: float = 0.5                # where in the frame that point is kept (0..1)
