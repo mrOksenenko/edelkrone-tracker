@@ -27,6 +27,7 @@ JOG_SPEED = 0.25
 JOG_MAX_SECONDS = 60.0
 LASER_SECONDS = 10.0
 FOCUS_HAND_RATE = 15.0      # percent of the ring per second while a focus button is held
+FOCUS_DIAL_PERIOD = 0.15    # s between targets while the wheel in the window is turned by hand
 FOCUS_PERIOD = 0.5          # s between targets sent to the focus motor: every call takes the head's time
 FOCUS_READ = 2.0            # s between readings of the ring position, only while tracking is off
 FOCUS_SLOW = 0.08           # s: a focus call that takes longer than this is written to the log
@@ -74,6 +75,7 @@ class Rig:
         self._focus_ok = False           # the device knows the ends of the ring
         self._focus_want = None          # (percent, time) asked for by the follower
         self._focus_hand = (0, 0.0)      # direction of a held button, when
+        self._focus_dial = None          # (percent, when) asked for by the wheel in the window
         self._focus_last = None          # last percent sent
         self._focus_sent_t = 0.0
         self._focus_read_t = 0.0
@@ -151,6 +153,7 @@ class Rig:
         self._slide_hand = (0, 0.0)
         self._hand = (0.0, 0.0)
         self._focus_hand = (0, 0.0)
+        self._focus_dial = None
         self._focus_want = None
         self._laser_until = min(self._laser_until, time.monotonic()) if self._laser_until else 0.0
         device = self.device
@@ -216,6 +219,10 @@ class Rig:
     def focus_hand(self, direction: int):
         """Focus buttons in the window; repeat while held."""
         self._focus_hand = (direction, time.monotonic()) if direction else (0, 0.0)
+
+    def focus_dial(self, percent: float):
+        """The focus wheel in the window: the ring goes to this place. Repeat while the wheel is held."""
+        self._focus_dial = (max(0.0, min(100.0, percent)), time.monotonic())
 
     def focus_read(self, name: str):
         """Read the ring position now and report it as ("focus_read", (name, percent))."""
@@ -698,7 +705,7 @@ class Rig:
 
     def _focus_setup(self):
         self._need()
-        self._focus_want, self._focus_hand = None, (0, 0.0)
+        self._focus_want, self._focus_hand, self._focus_dial = None, (0, 0.0), None
         self.device.focus.setup(timeout=120.0)
         self._focus_ok = True
         self._focus_pct = self._focus_last = self.device.focus.percent()
@@ -737,15 +744,20 @@ class Rig:
             raise err
         target = None
         direction, stamp = self._focus_hand
-        if direction and now - stamp < 0.5:
+        dial = self._focus_dial is not None and now - self._focus_dial[1] < 0.5
+        if dial:
+            target = self._focus_dial[0]
+        elif direction and now - stamp < 0.5:
             base = self._focus_last if self._focus_last is not None else self._focus_pct
             if base is not None:
                 target = max(0.0, min(100.0, base + direction * FOCUS_HAND_RATE * FOCUS_PERIOD))
         elif self._focus_want is not None and now - self._focus_want[1] < 0.5:
             target = self._focus_want[0]
-        if target is not None and now - self._focus_sent_t >= FOCUS_PERIOD:
+        if target is not None and now - self._focus_sent_t >= (FOCUS_DIAL_PERIOD if dial else FOCUS_PERIOD):
             gap = FOCUS_BIG if self._focus_last is None else abs(target - self._focus_last)
-            if direction and now - stamp < 0.5:
+            if dial:
+                go = gap >= 0.05                             # the wheel is for the finest adjustment, nothing is held back
+            elif direction and now - stamp < 0.5:
                 go = gap >= 0.3                              # a button held by hand is not held back
             else:                                            # the follower waits for the head to be still
                 quiet = now - self._busy_t >= FOCUS_QUIET

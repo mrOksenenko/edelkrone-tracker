@@ -32,10 +32,13 @@ position is lost. Only the slide axis is driven: a JibONE boom counts, the JibPL
 ## Safety zone
 
 The **Safety** tab draws the part of the phone's picture that the real camera records, as a rectangle
-over the preview. Pick the camera (sensor size) and the lens (focal length, adapter factor): the app
-shows the angle of view, crop factor and full-frame equivalent. The phone's own angle comes from its
-model id (macOS does not report it for a phone used as a camera), or you can type it. Shift the zone
-to correct for the camera sitting beside the phone.
+over the preview. Under **Camera** there are two drop-down lists, one for the camera and one for the lens,
+each with *Add* and *Delete*. A camera is a name and a sensor (Micro 4/3, Super 35, APS-C, Full frame or
+your own size); a lens is a name and the focal length written on it (and an adapter factor, 1 if there is
+none, 0.71 for a Speed Booster). From them the app shows the angle of view, crop factor and full-frame
+equivalent. The lists start with BMPCC, Sony A6300 and the four lenses that were there before, and are kept
+between runs. The phone's own angle comes from its model id (macOS does not report it for a phone used as
+a camera), or you can type it. Shift the zone to correct for the camera sitting beside the phone.
 
 ## Tracking quality
 
@@ -84,15 +87,24 @@ The focus motor (HeadPLUS with a focus motor) can turn the ring by itself as a t
 goes away. The SDK gives no distance, and the laser measures one point and cannot be read, so the ring is
 steered by what the person *looks like*. On the **Focus** tab:
 
-1. *Learn the lens*: the motor runs to both ends of the ring (percent 0 to 100 of the travel).
-2. *Ends of the ring*: turn the ring (hold *Ring −* / *Ring +*) to the closest focus and press *This is
-   macro*, then to infinity and press *This is infinity*. The ring is never sent past them, and infinity
-   counts as a mark: a person at infinity has the size 0.
-3. *Subjects in focus*: with a person in the picture (the whole body), turn the ring until they are sharp and
-   press *The subject is in focus now*. The ring position, the person's size and the iPhone's own lens
-   position are stored; the distance in metres is optional (shown only). One mark plus infinity is enough,
-   two marks are better.
-4. *Focus follows the person*: choose *Size of the person* or *iPhone focus*, switch it on. Targets are
+1. *Lens*: the lens on the motor. A lens added here or on the Safety tab appears in both. Every lens keeps its
+   own calibration (the ends of the ring and the points below) in the settings file, so choosing a lens
+   is enough; nothing is learned again. Deleting a lens deletes its calibration; *Delete the calibration* keeps
+   the lens and forgets what was learned.
+2. *Focus ring*: a wheel instead of two buttons. Press it and turn it with the pointer round its centre: the
+   further the pointer goes round, the more the ring turns (a full turn is 20 % of the ring; Shift makes it
+   five times finer). By default the wheel stops at the macro and
+   infinity of the lens; *The wheel may go past the calibrated ends* lets it go over the whole travel of
+   the motor. *The subject is in focus now* sits right below it.
+3. *Calibration of this lens*: *Learn the ring* (the motor runs to both ends of the ring, percent 0 to 100
+   of the travel; needed after the unit is switched on and after another lens is put on). Then *This is macro* and
+   *This is infinity*: the ends tell the motor which way to turn, the ring is never sent past them, and
+   infinity counts as a mark (a person at infinity has the size 0). Then the points: with a person in the
+   picture (the whole body), turn the wheel until they are sharp and press *The subject is in focus now*;
+   step back and do it again, two or three more times. The ring position and the person's size are
+   stored; the distance in metres is optional (shown only). The more points, the more exact the ring
+   lands (the Calibration card says rough, good or precise).
+4. *Focus follows the person*: switch it on. Targets are
    smoothed, limited to 40 % of the ring per second, and changes below the dead band are not sent. A person
    cut off by the frame, or nobody in the picture, leaves the ring where it is. It works while tracking is on
    (**Start tracking**); **Stop** ends it. The Focus tab says in words what it is doing, and the log has
@@ -106,9 +118,9 @@ steered by what the person *looks like*. On the **Focus** tab:
    The ring position is not read while tracking.
 
 Ring position is close to a straight line in the person's size (the size is one over the distance), so two
-points make the map; more marks bend it. The iPhone source uses `lensPosition` of the phone's autofocus, if the
-camera reports it: the app writes what it reports into `~/Library/Logs/edelkrone Tracker.log` ("camera focus
-state"). Not yet tried on a real motor: start with the switch off, check *Ring −* / *Ring +*, then follow.
+points make the map; more marks bend it. The phone's own focus is no longer used as a source: it reports
+nothing on a Continuity Camera. Not yet tried on a real motor with the wheel: start with the switch off,
+turn the wheel, then follow.
 
 ## Build
 

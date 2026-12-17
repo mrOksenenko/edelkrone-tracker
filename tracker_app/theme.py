@@ -1,13 +1,15 @@
 """shadcn/ui look (dark, zinc palette) for Qt: stylesheet and the few widgets Qt does not have."""
 from __future__ import annotations
 
+import math
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
-    QAbstractButton, QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+    QAbstractButton, QAbstractScrollArea, QAbstractSpinBox, QApplication, QButtonGroup, QComboBox, QFrame,
+    QHBoxLayout, QLabel, QPushButton, QSlider, QStyle, QStyleOptionSlider, QVBoxLayout, QWidget,
 )
 
 BG = "#09090b"
@@ -107,6 +109,68 @@ def stylesheet() -> str:
     """
 
 
+class WheelGuard(QObject):
+    """Scrolling over a slider, a list or a number must scroll the page, not change the value.
+
+    The wheel is handed to the scrolled page the control sits on; the control never sees it.
+    """
+    CONTROLS = (QSlider, QComboBox, QAbstractSpinBox)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel and isinstance(obj, self.CONTROLS):
+            parent = obj.parent()
+            while parent is not None and not isinstance(parent, QAbstractScrollArea):
+                parent = parent.parent()
+            if parent is not None:
+                QApplication.sendEvent(parent.viewport(), event)
+            else:
+                event.ignore()
+            return True
+        return False
+
+
+class Slider(QSlider):
+    """A horizontal slider that goes where it is pressed and then follows the pointer.
+
+    Qt's own slider moves a page step toward a press on the groove; this one puts the handle under the pointer.
+    The wheel does nothing to it (see WheelGuard).
+    """
+
+    def _value_at(self, x):
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        handle = self.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderHandle, self)
+        groove = self.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderGroove, self)
+        span = max(1, groove.width() - handle.width())
+        return QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), round(x - groove.x() - handle.width() / 2),
+                                              span)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.orientation() == Qt.Horizontal:
+            self.setValue(self._value_at(event.position().x()))
+            self.setSliderDown(True)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.isSliderDown():
+            self.setValue(self._value_at(event.position().x()))
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.isSliderDown():
+            self.setSliderDown(False)
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 def apply(app):
     app.setStyle("Fusion")
     palette = QPalette()
@@ -118,6 +182,8 @@ def apply(app):
         palette.setColor(role, QColor(colour))
     app.setPalette(palette)
     app.setStyleSheet(stylesheet())
+    app._wheel_guard = WheelGuard(app)              # kept alive by the application
+    app.installEventFilter(app._wheel_guard)
 
 
 def label(text="", role=None, wrap=False) -> QLabel:
@@ -309,3 +375,95 @@ class Stick(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(FG))
         p.drawEllipse(centre, 13, 13)
+
+
+class Dial(QWidget):
+    """A wheel for a value between `low` and `high`: press it and turn it with the pointer.
+
+    The wheel turns by the angle the pointer goes round the centre, so a slow small movement is a
+    small change and the pointer may be anywhere on the wheel. `per_turn` is how much a full turn
+    changes the value; Shift makes it five times finer. The mouse wheel does not turn it.
+    While held it keeps reporting its value (`held` is True), so the owner can repeat the order.
+    """
+    changed = Signal(float)
+    released = Signal()
+
+    def __init__(self, low=0.0, high=100.0, per_turn=20.0):
+        super().__init__()
+        self.low, self.high, self.per_turn = low, high, per_turn
+        self.value, self.held, self._last = (low + high) / 2, False, 0.0
+        self.setFixedSize(190, 190)
+        self.setCursor(Qt.OpenHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def set_range(self, low, high):
+        self.low, self.high = low, max(high, low)
+        self.value = max(self.low, min(self.high, self.value))
+        self.update()
+
+    def set_value(self, value):
+        """The value from outside (the ring's real position); ignored while the wheel is being turned."""
+        if not self.held and value is not None:
+            self.value = max(self.low, min(self.high, float(value)))
+            self.update()
+
+    def _angle(self, position):
+        return math.atan2(position.y() - self.height() / 2, position.x() - self.width() / 2)
+
+    def _turn(self, delta):
+        value = max(self.low, min(self.high, self.value + delta))
+        if value != self.value:
+            self.value = value
+            self.changed.emit(value)
+            self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.isEnabled():
+            self.held, self._last = True, self._angle(event.position())
+            self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        if not self.held:
+            return
+        angle = self._angle(event.position())
+        step = (angle - self._last + math.pi) % (2 * math.pi) - math.pi         # the way round, whichever side
+        self._last = angle
+        fine = 0.2 if event.modifiers() & Qt.ShiftModifier else 1.0
+        self._turn(math.degrees(step) / 360.0 * self.per_turn * fine)
+
+    def mouseReleaseEvent(self, _):
+        self.release()
+
+    def release(self):
+        if self.held:
+            self.held = False
+            self.setCursor(Qt.OpenHandCursor)
+            self.released.emit()
+            self.update()
+
+    def hideEvent(self, _):
+        self.release()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setOpacity(1.0 if self.isEnabled() else 0.35)
+        w, h = self.width(), self.height()
+        centre = QPointF(w / 2, h / 2)
+        radius = min(w, h) / 2 - 6
+        p.setPen(QPen(QColor(BORDER), 2))
+        p.setBrush(QColor(MUTED))
+        p.drawEllipse(centre, radius, radius)
+        turned = self.value / self.per_turn * 2 * math.pi
+        p.setPen(QPen(QColor(MUTED_FG), 2, Qt.SolidLine, Qt.RoundCap))
+        for i in range(48):                                      # the grip: ridges that go round with the wheel
+            a = turned + i * 2 * math.pi / 48
+            long = 14 if i % 4 == 0 else 8
+            inner, outer = radius - 4 - long, radius - 4
+            p.drawLine(QPointF(centre.x() + inner * math.sin(a), centre.y() - inner * math.cos(a)),
+                       QPointF(centre.x() + outer * math.sin(a), centre.y() - outer * math.cos(a)))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(FG))                                   # the index at the top, which does not turn
+        p.drawPolygon([QPointF(w / 2 - 6, 1), QPointF(w / 2 + 6, 1), QPointF(w / 2, 11)])
+        p.setPen(QColor(FG))
+        p.drawText(QRectF(0, h / 2 - 14, w, 28), Qt.AlignCenter, f"{self.value:.1f} %")

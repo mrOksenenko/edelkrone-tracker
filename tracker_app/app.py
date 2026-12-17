@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 import theme
 from draw_tab import DrawTab
-from engine import focus, grouping, optics, telemetry, vision
+from engine import focus, grouping, lenslib, optics, telemetry, vision
 from engine.rig import Rig
 from engine.settings import Settings
 from engine.tracking import Tracker
@@ -766,75 +766,84 @@ class Window(QMainWindow):
         return self.slider_page
 
     def _focus_tab(self):
-        self.focus_group = theme.Card("Focus motor")
-        self.focus_group.add(theme.button("Learn the lens (sweeps end to end)", on_click=self.focus_setup))
-        self.focus_value = QDoubleSpinBox()
-        self.focus_value.setLocale(QLocale(QLocale.English))
-        self.focus_value.setDecimals(0)
-        self.focus_value.setRange(0, 100)
-        self.focus_value.setSuffix(" %")
-        self.focus_value.setButtonSymbols(QDoubleSpinBox.NoButtons)
-        self.focus_group.row(self.focus_value, theme.button(
-            "Move focus", "primary", lambda: self.rig.focus_to(self.focus_value.value())))
-        self.focus_status = self.focus_group.add(theme.label("Ring position: not known yet.", "muted", wrap=True))
-        self.focus_beat = QTimer(self)                 # repeats the order while a button is held
-        self.focus_beat.timeout.connect(lambda: self.rig.focus_hand(self.focus_held))
-        self.focus_held = 0
-        down, up = theme.button("◀  Ring −"), theme.button("Ring +  ▶")
-        for direction, b in ((-1, down), (1, up)):
-            b.pressed.connect(lambda d=direction: self.hold_focus(d))
-            b.released.connect(lambda: self.hold_focus(0))
-        self.focus_group.row(down, up)
+        lens = theme.Card("Lens", "The lens on the focus motor. Every lens keeps its own calibration, so choosing it "
+                                  "is enough: there is nothing to learn again. Lenses are added here or on the "
+                                  "Safety tab.")
+        self.focus_lens_combo = QComboBox()
+        self.focus_lens_combo.activated.connect(self.pick_lens)
+        lens.add(self.focus_lens_combo)
+        lens.row(theme.button("Add a lens", on_click=lambda: self.safety_tab.add_lens()),
+                 theme.button("Delete the lens", on_click=lambda: self.safety_tab.delete_lens()))
+        self.lens_state = lens.add(theme.label("", "muted", wrap=True))
 
-        ends = theme.Card("Ends of the ring", "Turn the ring to the closest focus (macro) and press the first "
-                                              "button, then to infinity and press the second. The motor will "
-                                              "not follow past them.")
-        self.macro_button = theme.button("This is macro", on_click=lambda: self.focus_end("macro"))
-        self.inf_button = theme.button("This is infinity", on_click=lambda: self.focus_end("inf"))
-        ends.row(self.macro_button, self.inf_button)
-        self.ends_label = ends.add(theme.label("", "muted", wrap=True))
-        ends.add(theme.button("Forget the ends", on_click=self.forget_ends))
-
-        marks = theme.Card("Subjects in focus", "Put a person at some distance, turn the ring until they are "
-                                                "sharp and press the button. Do it again at another distance "
-                                                "(or mark infinity above and do it once). The iPhone's own "
-                                                "focus is stored too.")
-        self.look_label = marks.add(theme.label("Nobody in the picture.", "muted", wrap=True))
+        self.focus_ring = theme.Card("Focus ring", "Press the wheel and turn it with the pointer: the further round "
+                                                   "you go, the more the ring turns. Hold Shift for the finest "
+                                                   "steps.")
+        self.focus_dial = theme.Dial(0.0, 100.0, 20.0)
+        self.focus_dial.changed.connect(lambda value: self.rig.focus_dial(value))
+        self.focus_dial.released.connect(lambda: self.rig.focus_dial(self.focus_dial.value))
+        self.focus_beat = QTimer(self)                 # repeats the order while the wheel is held
+        self.focus_beat.timeout.connect(self.dial_beat)
+        self.focus_beat.start(100)
+        holder = QWidget()
+        centred = QHBoxLayout(holder)
+        centred.setContentsMargins(0, 0, 0, 0)
+        centred.addStretch(1)
+        centred.addWidget(self.focus_dial)
+        centred.addStretch(1)
+        self.focus_ring.add(holder)
+        self.focus_status = self.focus_ring.add(theme.label("Ring position: not known yet.", "muted", wrap=True))
+        self.wheel_row = self.focus_ring.add(self.check("The wheel may go past the calibrated ends", "focus_free_wheel"))
+        self.wheel_row.toggled.connect(lambda _: self.refresh_focus())
+        self.look_label = self.focus_ring.add(theme.label("Nobody in the picture.", "muted", wrap=True))
         self.focus_dist = QDoubleSpinBox()
         self.focus_dist.setLocale(QLocale(QLocale.English))
         self.focus_dist.setDecimals(2)
         self.focus_dist.setRange(0, 100)
-        self.focus_dist.setSuffix(" m  (0 = not known)")
+        self.focus_dist.setSuffix(" m  (0 = distance not known)")
         self.focus_dist.setButtonSymbols(QDoubleSpinBox.NoButtons)
-        marks.add(self.focus_dist)
-        marks.add(theme.button("The subject is in focus now", "primary", self.mark_focus))
+        self.focus_ring.add(self.focus_dist)
+        self.focus_ring.add(theme.button("The subject is in focus now", "primary", self.mark_focus))
+
+        calibration = theme.Card("Calibration of this lens", "The ends tell the motor which way to turn; every "
+                                                             "point where the subject is sharp makes it more exact. "
+                                                             "Put a person at some distance, turn the wheel until "
+                                                             "they are sharp and press the button above. Then "
+                                                             "step back and do it again, 2 or 3 times more.")
+        self.cal_state = calibration.add(theme.label("", "title", wrap=True))
+        calibration.add(theme.button("Learn the ring (the motor sweeps end to end)", on_click=self.focus_setup))
+        self.macro_button = theme.button("This is macro", on_click=lambda: self.focus_end("macro"))
+        self.inf_button = theme.button("This is infinity", on_click=lambda: self.focus_end("inf"))
+        calibration.add(theme.label("Turn the wheel to the closest focus and press the first button, then to "
+                                    "infinity and press the second.", "muted", wrap=True))
+        calibration.row(self.macro_button, self.inf_button)
+        self.ends_label = calibration.add(theme.label("", "muted", wrap=True))
+        calibration.add(theme.label("Points where the subject is sharp", "muted"))
         self.mark_list = QListWidget()
         self.mark_list.setFixedHeight(120)
         self.mark_list.setFocusPolicy(Qt.NoFocus)
-        marks.add(self.mark_list)
-        marks.row(theme.button("Delete the chosen mark", on_click=self.delete_mark),
-                  theme.button("Clear all", on_click=self.clear_marks))
+        calibration.add(self.mark_list)
+        calibration.row(theme.button("Delete the chosen point", on_click=self.delete_mark),
+                        theme.button("Clear the points", on_click=self.clear_marks))
+        calibration.add(theme.button("Delete the calibration of this lens", on_click=self.forget_calibration))
 
         follow = theme.Card("Focus follows the person", "While a person is tracked, the ring is turned to where "
-                                                        "their size (or the iPhone's focus) says they are. "
-                                                        "It works while tracking is on; Stop ends it.")
+                                                        "their size says they are. It works while tracking is on; "
+                                                        "Stop ends it.")
         self.focus_follow_row = follow.add(self.check("Follow the person with the focus", "focus_follow"))
         self.focus_follow_row.toggled.connect(lambda _: self.refresh_focus())
-        self.focus_source = theme.Segmented(["Size of the person", "iPhone focus"])
-        self.focus_source.select(1 if self.s.focus_source == "lens" else 0)
-        self.focus_source.chosen.connect(self.set_focus_source)
-        follow.add(self.focus_source)
         follow.add(self.slider("Smoothing, s", "focus_smooth", 0.0, 2.0, 0.1))
         follow.add(self.slider("Aim ahead, s", "focus_lead", 0.0, 2.0, 0.1))
         follow.add(self.slider("Ignore changes smaller than, %", "focus_deadband", 0.2, 3.0, 0.1))
         self.follow_label = follow.add(theme.label("", "muted", wrap=True))
-        self.refresh_focus()
 
         self.laser_group = theme.Card("Laser", "Uses an internal SDK command, not officially supported. "
                                                "Distance cannot be read. Do not point it at eyes.")
         self.laser_button = self.laser_group.add(theme.button("Turn on for 10 seconds", on_click=self.laser))
-        self.focus_cards = (self.focus_group, ends, marks, follow)
-        return self._page(self.focus_group, ends, marks, follow, self.laser_group)
+        self.focus_cards = (self.focus_ring, calibration, follow)
+        self.fill_focus_lens()
+        self.refresh_focus()
+        return self._page(lens, self.focus_ring, calibration, follow, self.laser_group)
 
     # ---- small controls ----------------------------------------------------
 
@@ -853,7 +862,7 @@ class Window(QMainWindow):
         head.addWidget(theme.label(text))
         head.addStretch(1)
         head.addWidget(number)
-        s = QSlider(Qt.Horizontal)
+        s = theme.Slider(Qt.Horizontal)
         s.setRange(0, round((hi - lo) / step))
         s.setFocusPolicy(Qt.NoFocus)
         s.setCursor(Qt.PointingHandCursor)
@@ -905,25 +914,39 @@ class Window(QMainWindow):
 
     # ---- focus ---------------------------------------------------------------
 
-    def hold_focus(self, direction):
-        self.focus_held = direction
-        if direction:
-            self.rig.focus_hand(direction)
-            self.focus_beat.start(100)
-        else:
-            self.focus_beat.stop()
-            self.rig.focus_hand(0)
+    def dial_beat(self):
+        """While the wheel is held the order is repeated, so that the ring keeps to where the wheel is."""
+        if self.focus_dial.held:
+            if not self.isActiveWindow():
+                self.focus_dial.release()
+            else:
+                self.rig.focus_dial(self.focus_dial.value)
+
+    def fill_focus_lens(self):
+        self.focus_lens_combo.blockSignals(True)
+        self.focus_lens_combo.clear()
+        for item in self.s.lenses:
+            self.focus_lens_combo.addItem(item["name"])
+        self.focus_lens_combo.setCurrentText(self.s.lens_name)
+        self.focus_lens_combo.blockSignals(False)
+
+    def pick_lens(self, index):
+        lenslib.choose_lens(self.s, self.s.lenses[index]["name"])
+        self.lens_changed()
+
+    def lens_changed(self):
+        """Another lens is chosen, added or deleted: every place that shows it follows."""
+        self.safety_tab.fill()
+        self.fill_focus_lens()
+        self.s.save()
+        self.update_zone()
+        self.refresh_focus()
 
     def current_look(self):
         """What the subject looks like now: (size in the picture, the phone's lens position)."""
         size = self.tracker.size_frac if self.tracker.size_ok else None
         lens = self.camera.lens if self.camera else None
         return size, lens
-
-    def set_focus_source(self, index):
-        self.s.focus_source = "lens" if index else "size"
-        self.focus_source.select(index)
-        self.refresh_focus()
 
     def mark_focus(self):
         size, lens = self.current_look()
@@ -956,10 +979,12 @@ class Window(QMainWindow):
         self.s.save()
         self.refresh_focus()
 
-    def forget_ends(self):
-        self.s.focus_macro_pct = self.s.focus_inf_pct = None
-        self.s.save()
-        self.refresh_focus()
+    def forget_calibration(self):
+        have = lenslib.summary(lenslib.current_lens(self.s))
+        if self.confirm(f"Delete the focus calibration of {self.s.lens_name} ({have})? The lens itself stays."):
+            lenslib.clear_calibration(self.s)
+            self.s.save()
+            self.refresh_focus()
 
     def delete_mark(self):
         row = self.mark_list.currentRow()
@@ -975,27 +1000,47 @@ class Window(QMainWindow):
 
     def refresh_focus(self):
         s = self.s
+        lenslib.store_calibration(s)                  # the lens in use shows what is in the working copy
         fmt = lambda v: "not marked" if v is None else f"{v:.0f} %"
         self.ends_label.setText(f"Macro: {fmt(s.focus_macro_pct)}   ·   infinity: {fmt(s.focus_inf_pct)}")
         self.mark_list.clear()
-        for m in focus.marks_of(s):
+        marks = focus.marks_of(s)
+        for m in marks:
             text = f"ring {m.percent:.0f} %"
             if m.size:
                 text += f"  ·  size {m.size:.2f}"
-            if m.lens is not None:
-                text += f"  ·  phone lens {m.lens:.2f}"
             if m.distance:
                 text += f"  ·  {m.distance:g} m"
             self.mark_list.addItem(text)
-        why = focus.problem(s, s.focus_source)
-        if not self.rig.focus_ready:
-            note = "Learn the lens first (Focus motor, above)."
+        ends = s.focus_macro_pct is not None and s.focus_inf_pct is not None
+        if not ends and not marks:
+            state = "Not calibrated yet."
+        else:
+            quality = ("rough: add points where the subject is sharp" if len(marks) < 2 else
+                       "good" if len(marks) < 4 else "precise")
+            state = f"{'Ends marked' if ends else 'Ends not marked'}, {len(marks)} point{'s' if len(marks) != 1 else ''}: {quality}."
+        self.cal_state.setText(f"{s.lens_name}: {state}")
+        ready = self.rig.focus_ready
+        self.lens_state.setText(f"Calibration: {lenslib.summary(lenslib.current_lens(s))}.  " +
+                                ("The motor knows the ring." if ready else
+                                 "The motor does not know the ring yet: press \"Learn the ring\" below "
+                                 "(after switching the unit on, or after putting on another lens)."))
+        low, high = 0.0, 100.0
+        if ends and not s.focus_free_wheel:
+            low, high = sorted((s.focus_macro_pct, s.focus_inf_pct))
+        self.focus_dial.set_range(low, high)
+        self.focus_dial.setEnabled(ready)
+        if self.focus_pct is not None:
+            self.focus_dial.set_value(self.focus_pct)
+        why = focus.problem(s, "size")
+        if not ready:
+            note = "Learn the ring first (Calibration, below)."
         elif why:
             note = why
         elif s.focus_follow:
             note = "Following: the ring is turned while a person is tracked."
         else:
-            note = "The marks are enough. Switch the following on."
+            note = "The calibration is enough. Switch the following on."
         self.follow_label.setText(note)
 
     def update_look(self):
@@ -1062,10 +1107,10 @@ class Window(QMainWindow):
 
     def update_zone(self):
         """Recomputes the safety zone: the shooting camera's lens against the phone's view."""
-        info = self.camera_info or self.camera_box.currentData() or {}
+        info = self.camera_info or {}               # the camera connected now, not the one chosen in the list
         image = self.preview.image
         self.frame_aspect = image.width() / image.height() if image else 16 / 9
-        lens, phone_h = self.safety_tab.refresh(info.get("model"), self.frame_aspect)
+        lens, phone_h = self.safety_tab.refresh(info.get("model"), self.frame_aspect, self.camera_info is not None)
         self.preview.zone = (lens, phone_h, self.safety_tab.caption()) if lens.valid and phone_h > 0 else None
         z = None
         if self.s.zone_on and lens.valid and phone_h > 0:
@@ -1133,6 +1178,7 @@ class Window(QMainWindow):
         self.disconnect_camera()
         self.s.camera_id = self.camera_id = camera["id"]
         self.camera_info = camera
+        self.update_zone()                   # the model of this phone, found as it is connected
         logging.info("camera connect: %s", camera["name"])
         self.preview.message = "Opening the camera…"
         self.preview.update()
@@ -1157,6 +1203,8 @@ class Window(QMainWindow):
         if hasattr(self, "safety_tab"):
             self.safety_tab.set_adjusting(False)
         self.preview.image, self.preview.boxes, self.preview.view = None, [], None
+        if hasattr(self, "safety_tab"):
+            self.update_zone()               # no camera: no phone model
         self.preview.message = message
         self.preview.update()
         self.camera_disconnect.setEnabled(False)
@@ -1203,7 +1251,7 @@ class Window(QMainWindow):
 
     def stop_all(self):
         self.hold_slide(0)
-        self.hold_focus(0)
+        self.focus_dial.release()
         for stick in (self.pan_stick, self.tilt_stick):
             stick.release()
         self.rig.stop()
@@ -1307,7 +1355,7 @@ class Window(QMainWindow):
             self.keys_card.refresh_list()
         elif kind == "focus":
             self.focus_pct = data
-            self.focus_value.setValue(data)
+            self.focus_dial.set_value(data)
             self.focus_status.setText(f"Ring position: {data:.0f} %")
             self.refresh_focus()
             self.say(f"Focus: {data:.0f} %")

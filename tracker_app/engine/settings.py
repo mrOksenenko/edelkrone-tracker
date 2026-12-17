@@ -88,6 +88,11 @@ class Settings:
     lens_preset: str = "Samyang 16"       # "Samyang 16" | "Sony 16" | "Sony 30" | "Sony 50" | "Custom"
     lens_focal: float = 16.0             # mm
     lens_adapter: float = 1.0            # focal reducer factor, 0.71 for a Speed Booster
+    cameras: list = field(default_factory=list)    # the user's cameras: {name, sensor, w, h}; see engine/lenslib.py
+    camera_name: str = ""
+    lenses: list = field(default_factory=list)     # the user's lenses: {name, focal, adapter, focus: {marks, macro, inf}}
+    lens_name: str = ""
+    focus_free_wheel: bool = False       # the focus wheel goes past the calibrated ends, to the ends of the motor
     phone_fov: float = 0.0               # degrees across the picture; 0 = from the phone's model
     zone_shift_x: float = 0.0            # parallax: the camera sits beside the phone, % of the picture width
     zone_shift_y: float = 0.0
@@ -105,6 +110,8 @@ class Settings:
     module_macs: list[str] = field(default_factory=list)
 
     def save(self, path: Path = PATH) -> None:
+        from engine import lenslib
+        lenslib.store_calibration(self)                 # what was learned belongs to the lens in use
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(asdict(self), indent=2))
 
@@ -113,9 +120,13 @@ class Settings:
         try:
             data = json.loads(path.read_text())
         except (OSError, ValueError):
-            return cls()
+            data = {}
         known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         if known.get("focus_defaults", 0) < 3:        # an older file: the steadier follower, and the size of the person
             for key in ("focus_smooth", "focus_deadband", "focus_source"):     # (the phone does not report its focus)
                 known.pop(key, None)
-        return cls(**known)
+        from engine import lenslib
+        s = cls(**known)
+        s.focus_source = "size"                          # the phone's own focus is not used any more
+        lenslib.ensure(s)
+        return s

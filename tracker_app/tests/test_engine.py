@@ -1166,6 +1166,208 @@ def test_with_numeric_follow_the_focus_does_not_wait_for_the_head():
     assert sent == [("focus", 53.0)]
 
 
+# ---- cameras, lenses and the calibration of each lens ----------------------------------------
+
+def test_cameras_and_lenses_start_with_the_present_ones_and_can_be_added_and_deleted():
+    from engine import lenslib
+    s = Settings()
+    lenslib.ensure(s)
+    assert [c["name"] for c in s.cameras] == ["BMPCC", "Sony A6300"] and s.camera_name == "BMPCC"
+    assert [x["name"] for x in s.lenses] == ["Samyang 16", "Sony 16", "Sony 30", "Sony 50"]
+    assert (s.cam_sensor_w, s.cam_sensor_h, s.lens_focal) == (12.48, 7.02, 16.0)
+    lenslib.add_camera(s, "Lumix", "Micro 4/3")
+    assert s.camera_name == "Lumix" and (s.cam_sensor_w, s.cam_sensor_h) == lenslib.SENSORS["Micro 4/3"]
+    lenslib.add_camera(s, "Lumix", "Other size", 20.0, 11.0)             # the same name gets a number
+    assert s.camera_name == "Lumix (2)" and s.cam_sensor_w == 20.0
+    assert lenslib.delete_camera(s, "Lumix (2)") and s.camera_name == "BMPCC"
+    lenslib.add_lens(s, "Zeiss 85", 85.0, 0.71)
+    assert s.lens_name == "Zeiss 85" and s.lens_focal == 85.0 and s.lens_adapter == 0.71
+    assert lenslib.delete_lens(s, "Zeiss 85") and s.lens_name == "Samyang 16" and s.lens_focal == 16.0
+    one = Settings(cameras=[{"name": "A", "sensor": "APS-C", "w": 23.5, "h": 13.2}], camera_name="A")
+    assert not lenslib.delete_camera(one, "A"), "the last camera stays"
+
+
+def test_each_lens_keeps_its_own_focus_calibration():
+    from engine import lenslib
+    s = Settings()
+    lenslib.ensure(s)
+    s.focus_macro_pct, s.focus_inf_pct, s.focus_marks = 5.0, 95.0, [{"percent": 40.0, "size": 0.3}]
+    lenslib.choose_lens(s, "Sony 50")                       # a lens never calibrated is empty
+    assert s.focus_macro_pct is None and s.focus_marks == []
+    s.focus_macro_pct, s.focus_inf_pct, s.focus_marks = 12.0, 80.0, [{"percent": 33.0, "size": 0.2}, {"percent": 50.0, "size": 0.1}]
+    lenslib.choose_lens(s, "Samyang 16")                    # and the first one has what it had
+    assert (s.focus_macro_pct, s.focus_inf_pct, len(s.focus_marks)) == (5.0, 95.0, 1)
+    lenslib.choose_lens(s, "Sony 50")
+    assert (s.focus_macro_pct, len(s.focus_marks)) == (12.0, 2)
+    lenslib.clear_calibration(s)
+    lenslib.choose_lens(s, "Samyang 16")
+    assert s.focus_macro_pct == 5.0, "deleting one calibration leaves the others"
+    lenslib.choose_lens(s, "Sony 50")
+    assert s.focus_macro_pct is None and s.focus_marks == []
+
+
+def test_the_lists_and_calibrations_survive_a_restart_and_an_old_file_is_carried_over():
+    import json
+    from tempfile import TemporaryDirectory
+    from engine import lenslib
+    with TemporaryDirectory() as d:
+        path = Path(d) / "s.json"
+        s = Settings.load(path)
+        lenslib.add_lens(s, "Zeiss 85", 85.0)
+        s.focus_macro_pct, s.focus_inf_pct = 7.0, 77.0
+        s.save(path)
+        back = Settings.load(path)
+        assert back.lens_name == "Zeiss 85" and back.focus_macro_pct == 7.0 and back.focus_inf_pct == 77.0
+        lenslib.choose_lens(back, "Sony 30")
+        assert back.focus_macro_pct is None
+        old = {"cam_preset": "Sony A6300", "cam_sensor_w": 23.5, "cam_sensor_h": 13.2, "lens_preset": "Sony 50",
+               "lens_focal": 50.0, "focus_macro_pct": 9.0, "focus_inf_pct": 60.0, "focus_source": "lens",
+               "focus_marks": [{"percent": 30.0, "size": 0.25}]}
+        path.write_text(json.dumps(old))
+        carried = Settings.load(path)
+        assert carried.camera_name == "Sony A6300" and carried.lens_name == "Sony 50"
+        assert carried.focus_macro_pct == 9.0 and len(carried.focus_marks) == 1, "what was learned goes to the lens in use"
+        assert carried.focus_source == "size", "the phone's own focus is not used"
+        lenslib.choose_lens(carried, "Sony 16")
+        assert carried.focus_macro_pct is None
+        odd = {"cam_sensor_w": 10.0, "cam_sensor_h": 5.0, "lens_focal": 21.0}      # numbers that match no preset
+        path.write_text(json.dumps(odd))
+        mine = Settings.load(path)
+        assert mine.cam_sensor_w == 10.0 and mine.lens_focal == 21.0
+
+
+def test_the_focus_wheel_asks_for_fine_positions_without_waiting_for_the_head():
+    s = Settings()
+    rig = Rig(s, sdk=object())
+    device = NumericDevice()
+    sent = []
+    device.focus = NS(_session=NS(commands=NS(numeric_focus_move_percent=lambda p: ("focus", p)),
+                                  send=lambda c: sent.append(c)), percent=lambda: 50.0)
+    rig.attach(device)
+    rig._focus_ok, rig._focus_last = True, 50.0
+    rig._busy_t = time.monotonic()                              # the head is busy: the follower would wait
+    rig._focus_sent_t = time.monotonic() - 1.0
+    rig.focus_dial(50.2)                                        # 0.2 % is below the follower's dead band
+    rig._focus_step(time.monotonic())
+    rig._focus_join()
+    assert sent == [("focus", 50.2)]
+
+
+def test_the_dial_turns_with_the_pointer_and_stays_in_its_range():
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtWidgets import QApplication
+    import theme
+    QApplication.instance() or QApplication([])
+    d = theme.Dial(10.0, 60.0, 20.0)
+    d.value = 50.0
+
+    class Move:
+        def __init__(self, x, y, mods=Qt.NoModifier):
+            self.p, self.m = QPointF(x, y), mods
+        position = lambda self: self.p
+        button = lambda self: Qt.LeftButton
+        modifiers = lambda self: self.m
+    d.mousePressEvent(Move(95, 10))
+    for x, y in ((140, 25), (170, 60), (180, 95)):                 # a quarter turn clockwise: a quarter of 20 %
+        d.mouseMoveEvent(Move(x, y))
+    assert abs(d.value - 55.0) < 0.05
+    for x, y in ((170, 130), (95, 180), (10, 95), (95, 10), (180, 95), (95, 180)):     # on round, past the top end
+        d.mouseMoveEvent(Move(x, y))
+    assert d.value == 60.0
+    d.mouseReleaseEvent(Move(0, 0))
+    assert not d.held
+
+
+def test_saved_cameras_and_lenses_can_be_edited_and_the_lens_keeps_its_calibration():
+    from engine import lenslib
+    s = Settings()
+    lenslib.ensure(s)
+    lenslib.choose_lens(s, "Sony 30")
+    s.focus_macro_pct, s.focus_inf_pct = 6.0, 88.0
+    lenslib.edit_lens(s, "Sony 30", "Sigma 30 f1.4", 30.0, 0.71)
+    assert s.lens_name == "Sigma 30 f1.4" and s.lens_adapter == 0.71 and s.focus_macro_pct == 6.0
+    lenslib.choose_lens(s, "Sony 16")
+    lenslib.choose_lens(s, "Sigma 30 f1.4")
+    assert (s.focus_macro_pct, s.focus_inf_pct) == (6.0, 88.0), "renaming does not lose the calibration"
+    lenslib.edit_lens(s, "Sony 50", "Sony 16", 55.0)                 # a name already taken gets a number
+    assert "Sony 16 (2)" in [x["name"] for x in s.lenses]
+    lenslib.edit_camera(s, "Sony A6300", "A6300 Super 35 mode", "Super 35")
+    assert [c["name"] for c in s.cameras][1] == "A6300 Super 35 mode" and s.camera_name == "BMPCC"
+    lenslib.choose_camera(s, "A6300 Super 35 mode")
+    assert (s.cam_sensor_w, s.cam_sensor_h) == lenslib.SENSORS["Super 35"]
+    lenslib.edit_camera(s, "A6300 Super 35 mode", "A6300", "Other size", 20.0, 11.0)
+    assert (s.camera_name, s.cam_sensor_w, s.cam_sensor_h) == ("A6300", 20.0, 11.0)
+
+
+def test_the_phone_model_is_only_known_while_a_camera_is_connected():
+    from PySide6.QtWidgets import QApplication
+    import theme
+    from safety_tab import SafetyTab
+    QApplication.instance() or QApplication([])
+    from types import SimpleNamespace as N
+    lenslib_settings = Settings()
+    from engine import lenslib
+    lenslib.ensure(lenslib_settings)
+    tab = SafetyTab.__new__(SafetyTab)
+    tab.s = lenslib_settings
+    text, angle = tab.phone_view("iPhone12,8", connected=False)
+    assert angle == 0.0 and "No camera is connected" in text
+    text, angle = tab.phone_view("iPhone12,8", connected=True)
+    assert angle > 50 and "iPhone SE (2nd generation)" in text
+    text, angle = tab.phone_view(None, connected=True)
+    assert angle == 0.0 and "not an iPhone" in text
+    lenslib_settings.phone_fov = 70.0
+    assert tab.phone_view(None, connected=False)[1] == 70.0, "an angle typed by hand always counts"
+
+
+def test_a_slider_goes_where_it_is_pressed_and_ignores_the_wheel_even_inside_a_scroll_area():
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
+    import theme
+    app = QApplication.instance() or QApplication([])
+    theme.apply(app)
+    page = QWidget()
+    box = QVBoxLayout(page)
+    slider = theme.Slider(Qt.Horizontal)
+    slider.setRange(0, 100)
+    slider.setValue(10)
+    box.addWidget(slider)
+    for _ in range(40):
+        box.addWidget(QWidget())
+    area = QScrollArea()
+    area.setWidget(page)
+    area.resize(300, 200)
+    area.show()
+    app.processEvents()
+
+    class Press:
+        def __init__(self, x):
+            self.p = QPointF(x, 5)
+        position = lambda self: self.p
+        button = lambda self: Qt.LeftButton
+        accept = lambda self: None
+    from PySide6.QtWidgets import QStyle, QStyleOptionSlider
+
+    def handle_centre():
+        option = QStyleOptionSlider()
+        slider.initStyleOption(option)
+        return slider.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderHandle, slider).center().x()
+    x = slider.width() * 0.75
+    slider.mousePressEvent(Press(x))                                 # a click far from the handle: right there, not a step
+    assert abs(handle_centre() - x) <= slider.width() / 100 + 2, (handle_centre(), x)
+    x = slider.width() * 0.25
+    slider.mouseMoveEvent(Press(x))                                  # held, it follows
+    assert abs(handle_centre() - x) <= slider.width() / 100 + 2
+    slider.mouseReleaseEvent(Press(0))
+    assert not slider.isSliderDown()
+    before = slider.value()
+    wheel = QWheelEvent(QPointF(10, 5), QPointF(10, 5), QPoint(0, 0), QPoint(0, -120), Qt.NoButton, Qt.NoModifier,
+                        Qt.NoScrollPhase, False)
+    QApplication.sendEvent(slider, wheel)
+    assert slider.value() == before, "the wheel does not move a slider"
+
+
 if __name__ == "__main__":
     failed = 0
     for name, test in list(globals().items()):
