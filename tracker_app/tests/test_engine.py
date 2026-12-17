@@ -1560,6 +1560,38 @@ def test_the_ring_map_goes_on_steeply_beyond_the_far_mark():
     assert focus.percent_for(s, "size", 0.01) <= 100.0
 
 
+def test_the_safety_zone_can_still_be_adjusted_in_object_mode_and_the_box_is_drawn_otherwise():
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+    import numpy as np
+    import theme, app as app_module
+    from engine import lenslib
+    qt = QApplication.instance() or QApplication([])
+    theme.apply(qt)
+    s = Settings(mode="object")
+    lenslib.ensure(s)
+    w = app_module.Window(s)
+    pv = w.preview
+    pv.show_frame(np.zeros((720, 1280, 3), np.uint8), [], None)
+    pv.resize(800, 450)
+    ev = lambda kind, p, b, bs: QMouseEvent(kind, QPointF(*p), QPointF(*p), b, bs, Qt.NoModifier)
+    seen = []
+    pv._adjust_drag = lambda pos: seen.append(pos)
+    pv.adjust, pv._drag = True, True
+    pv.mouseMoveEvent(ev(QEvent.MouseMove, (100, 100), Qt.NoButton, Qt.LeftButton))
+    assert seen, "dragging the zone must reach the zone code in object mode too"
+    pv.adjust, pv._drag = False, None
+    got = []
+    pv.select.connect(lambda *v: got.append(v))
+    r = pv._rect()
+    p0, p1 = (r.x() + 50, r.y() + 50), (r.x() + 200, r.y() + 150)
+    pv.mousePressEvent(ev(QEvent.MouseButtonPress, p0, Qt.LeftButton, Qt.LeftButton))
+    pv.mouseMoveEvent(ev(QEvent.MouseMove, p1, Qt.NoButton, Qt.LeftButton))
+    pv.mouseReleaseEvent(ev(QEvent.MouseButtonRelease, p1, Qt.LeftButton, Qt.NoButton))
+    assert len(got) == 1 and got[0][2] > 100 and got[0][3] > 50
+
+
 if __name__ == "__main__":
     failed = 0
     for name, test in list(globals().items()):

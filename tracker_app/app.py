@@ -57,8 +57,7 @@ class CameraThread(threading.Thread):
         self.index, self.s, self.tracker, self.rig, self.bridge = index, settings, tracker, rig, bridge
         self.recorder = recorder
         self.follower = focus.Follower(settings)
-        self.lens = None                # where the phone's own autofocus has put its lens, 0 near .. 1 far
-        self._lens_t, self._lens_logged, self._uid = 0.0, 0, None
+        self.lens = None                # never read: the phone focuses by itself, the app does not touch it
         self.focus_note, self._note_logged = "", ("", 0.0)   # what the follower is doing, in words
         self.running = True
         self.live = False           # a still placeholder is not a picture from the camera
@@ -74,18 +73,7 @@ class CameraThread(threading.Thread):
             self.fail(f"Camera error: {type(e).__name__}: {e}")
 
     def _focus(self, now, view):
-        """The phone's lens position, and the ring position the follower wants."""
-        if self._uid and now - self._lens_t > 0.5:
-            self._lens_t = now
-            try:
-                state = vision.lens_state(self._uid)
-            except Exception as e:
-                state = {"error": str(e)}
-            value = state.get("lensPosition")
-            self.lens = value if isinstance(value, float) else None
-            if self._lens_logged < 40:                  # so that it can be seen what this camera reports
-                self._lens_logged += 1
-                logging.info("camera focus state: %s", state)
+        """The ring position the follower wants. The phone's own focus is left entirely to the phone."""
         s = self.s
         if not s.focus_follow:
             self.follower.reset()
@@ -131,10 +119,6 @@ class CameraThread(threading.Thread):
             self.fail("The camera did not open.\nPress Connect camera to try again.")
             return
         detectors = {}
-        try:
-            self._uid = vision.list_cameras()[self.index]["id"]
-        except Exception:
-            self._uid = None
         previous, changed, fps_t, frames, fps = None, time.time(), time.time(), 0, 0.0
         failures = 0
         while self.running:
@@ -385,7 +369,12 @@ class Preview(QWidget):
             self._adjusted(r, box.center(), box.width() * math.exp(event.angleDelta().y() / 1200.0), z, box)
 
     def mouseMoveEvent(self, event):
-        if self.adjust and self._drag:
+        if self._band is not None:
+            r = self._rect()
+            p = event.position()
+            self._band = (self._band[0], (min(max(p.x(), r.left()), r.right()), min(max(p.y(), r.top()), r.bottom())))
+            self.update()
+        elif self.adjust and self._drag:
             self._adjust_drag(event.position())
         elif self.adjust:
             got = self._zone_box(self._rect())
@@ -396,6 +385,7 @@ class Preview(QWidget):
 
     def mouseReleaseEvent(self, event):
         self._drag = None
+        self._finish_box()
 
     def mousePressEvent(self, event):
         if self.adjust:
@@ -414,16 +404,7 @@ class Preview(QWidget):
         if event.button() == Qt.RightButton and self.image:
             self.pick.emit(x * self.image.width(), y * self.image.height())
 
-    def mouseMoveEvent(self, event):
-        if self._band is not None:
-            r = self._rect()
-            p = event.position()
-            self._band = (self._band[0], (min(max(p.x(), r.left()), r.right()), min(max(p.y(), r.top()), r.bottom())))
-            self.update()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
+    def _finish_box(self):
         if self._band is None:
             return
         (x0, y0), (x1, y1) = self._band
