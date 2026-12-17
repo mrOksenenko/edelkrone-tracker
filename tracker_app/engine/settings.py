@@ -24,6 +24,7 @@ class Settings:
     min_speed: float = 0.0
     invert_pan: bool = False
     invert_tilt: bool = False
+    swap_axes: bool = False              # the unit reported as pan really tilts
     pan_range: float = 75.0              # degrees from where tracking was switched on
     tilt_range: float = 30.0
     # lost target
@@ -39,6 +40,32 @@ class Settings:
     invert_slide: bool = False
     slide_min: float | None = None       # absolute cm; None = +-5 cm around where it was connected
     slide_max: float | None = None
+    # slider keypoints
+    key_points: list[float] = field(default_factory=list)    # cm, in the order of travel
+    key_mode: str = "once"               # "once" | "loop" | "pingpong"
+    key_speed: float = 0.3               # joystick fraction
+    key_ease: bool = True                # slow down into every point
+    key_slow_cm: float = 8.0             # length of that slowing
+    key_dwell: float = 0.0               # seconds standing at each point
+    # safety zone: the shooting camera inside the phone's picture
+    zone_on: bool = True
+    cam_preset: str = "Blackmagic Pocket Cinema Camera (original)"
+    cam_sensor_w: float = 12.48          # mm, the part of the sensor used for video
+    cam_sensor_h: float = 7.02
+    lens_preset: str = "Samyang Cine 16mm T2.2"
+    lens_focal: float = 16.0             # mm
+    lens_adapter: float = 1.0            # focal reducer factor, 0.71 for a Speed Booster
+    phone_fov: float = 0.0               # degrees across the picture; 0 = from the phone's model
+    zone_shift_x: float = 0.0            # parallax: the camera sits beside the phone, % of the picture width
+    zone_shift_y: float = 0.0
+    # drawing with the laser
+    draw_text: str = "A"
+    draw_height_cm: float = 30.0         # letter height on the wall
+    draw_distance_m: float = 2.0         # head to wall
+    draw_speed: float = 0.1              # joystick fraction while drawing
+    draw_rate: float = 0.0               # measured degrees per second at full stick; 0 = not yet
+    draw_timed: str = ""                 # which drawing draw_seconds was measured on
+    draw_seconds: float = 0.0
     # memory
     camera_id: str = ""
     head_mac: str = ""

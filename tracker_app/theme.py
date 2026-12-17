@@ -4,7 +4,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
@@ -71,11 +71,11 @@ def stylesheet() -> str:
     QPushButton[variant="destructive"] {{ background: {RED}; color: {FG}; border-color: {RED}; font-weight: 600; }}
     QPushButton[variant="destructive"]:hover {{ background: {RED_HOVER}; }}
     QPushButton[variant="segment"] {{ background: transparent; color: {MUTED_FG}; border: 1px solid transparent;
-                                      border-radius: 7px; padding: 6px 8px; }}
+                                      border-radius: 7px; padding: 6px 3px; }}
     QPushButton[variant="segment"]:hover {{ color: {FG}; }}
     QPushButton[variant="segment"]:checked {{ background: {BG}; color: {FG}; border-color: {BORDER}; }}
 
-    QComboBox, QDoubleSpinBox {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 8px;
+    QComboBox, QDoubleSpinBox, QLineEdit {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 8px;
                                  padding: 7px 12px; selection-background-color: {ACCENT}; }}
     QComboBox:hover {{ background: {MUTED}; }}
     QComboBox::drop-down {{ border: none; width: 30px; }}
@@ -227,3 +227,83 @@ class SwitchRow(QWidget):
         self.switch = Switch(on)
         self.switch.toggled.connect(self.toggled)
         row.addWidget(self.switch)
+
+
+class Stick(QWidget):
+    """A one-axis joystick: drag the knob, it springs back when let go.
+
+    While held it keeps reporting its value, so that a lost mouse release cannot leave a motor running.
+    """
+    moved = Signal(float)
+
+    def __init__(self, vertical=False):
+        super().__init__()
+        self.vertical, self.value, self.held = vertical, 0.0, False
+        self.setCursor(Qt.OpenHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        if vertical:
+            self.setFixedSize(44, 104)
+        else:
+            self.setMinimumSize(200, 44)
+        self.beat = QTimer(self)
+        self.beat.setInterval(100)
+        self.beat.timeout.connect(self._beat)
+
+    def _beat(self):
+        if not self.window().isActiveWindow():
+            self.release()
+        elif self.held:
+            self.moved.emit(self.value)
+
+    def release(self):
+        if not self.held:
+            return
+        self.held, self.value = False, 0.0
+        self.beat.stop()
+        self.moved.emit(0.0)
+        self.update()
+
+    def _set(self, position):
+        travel = (self.height() if self.vertical else self.width()) / 2 - 16
+        offset = (self.height() / 2 - position.y()) if self.vertical else (position.x() - self.width() / 2)
+        push = max(-1.0, min(1.0, offset / travel))
+        self.value = 0.0 if abs(push) < 0.08 else push * abs(push) * 0.7 + push * 0.3   # fine near the middle
+        self.moved.emit(self.value)
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.isEnabled():
+            self.held = True
+            self.beat.start()
+            self._set(event.position())
+
+    def mouseMoveEvent(self, event):
+        if self.held:
+            self._set(event.position())
+
+    def mouseReleaseEvent(self, _):
+        self.release()
+
+    def hideEvent(self, _):
+        self.release()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setOpacity(1.0 if self.isEnabled() else 0.35)
+        w, h = self.width(), self.height()
+        track = QRectF(w / 2 - 16, 0, 32, h) if self.vertical else QRectF(0, h / 2 - 16, w, 32)
+        p.setPen(QPen(QColor(BORDER), 1))
+        p.setBrush(QColor(MUTED))
+        p.drawRoundedRect(track.adjusted(0.5, 0.5, -0.5, -0.5), 16, 16)
+        p.setPen(QColor(MUTED_FG))
+        ends = ((QRectF(track.x(), 4, 32, 20), "▲"), (QRectF(track.x(), h - 24, 32, 20), "▼")) if self.vertical \
+            else ((QRectF(6, track.y(), 24, 32), "◀"), (QRectF(w - 30, track.y(), 24, 32), "▶"))
+        for rect, arrow in ends:
+            p.drawText(rect, Qt.AlignCenter, arrow)
+        travel = (h if self.vertical else w) / 2 - 16
+        push = max(-1.0, min(1.0, self.value))
+        centre = QPointF(w / 2, h / 2 - push * travel) if self.vertical else QPointF(w / 2 + push * travel, h / 2)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(FG))
+        p.drawEllipse(centre, 13, 13)

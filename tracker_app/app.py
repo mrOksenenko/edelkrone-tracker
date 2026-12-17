@@ -17,10 +17,13 @@ from PySide6.QtWidgets import (
 )
 
 import theme
-from engine import vision
+from draw_tab import DrawTab
+from engine import grouping, optics, vision
 from engine.rig import Rig
 from engine.settings import Settings
 from engine.tracking import Tracker
+from keys_card import KeysCard
+from safety_tab import SafetyTab
 
 LOG = Path.home() / "Library/Logs/edelkrone Tracker.log"
 STATE_TEXT = {"tracking": "Tracking", "following": "Following", "searching": "Searching",
@@ -28,6 +31,15 @@ STATE_TEXT = {"tracking": "Tracking", "following": "Following", "searching": "Se
 STATE_COLOUR = {"tracking": theme.GREEN, "following": theme.AMBER, "searching": theme.AMBER,
                 "lost": theme.RED, "idle": theme.MUTED_FG}
 FRAMING = (("Left third", 1 / 3), ("Center", 0.5), ("Right third", 2 / 3))
+
+
+LOST_CAMERA = "The camera disconnected.\nPress Connect camera to connect again."
+NO_CAMERA = "No camera connected.\nChoose one on the Devices tab and press Connect camera."
+FROZEN_AFTER = 8.0      # seconds without a new picture
+WAIT_HINT_AFTER = 3.0
+NOT_LIVE = "Waiting for a live picture: the camera is open but the image does not change."
+SONY_HINT = ("Sony shows only its placeholder. On the camera set Menu → Setup → USB Connection → PC Remote,\n"
+             "plug the cable straight into the Mac (no hub), then switch the camera off and on.")
 
 
 class Bridge(QObject):
@@ -43,6 +55,8 @@ class CameraThread(threading.Thread):
         super().__init__(daemon=True)
         self.index, self.s, self.tracker, self.rig, self.bridge = index, settings, tracker, rig, bridge
         self.running = True
+        self.live = False           # a still placeholder is not a picture from the camera
+        self.started = time.time()
         self.pending = False        # a frame is waiting for the window: do not queue more
 
     def run(self):
@@ -50,7 +64,11 @@ class CameraThread(threading.Thread):
             self._loop()
         except Exception as e:
             logging.exception("camera thread")
-            self.bridge.camera_error.emit(f"Camera error: {type(e).__name__}: {e}")
+            self.fail(f"Camera error: {type(e).__name__}: {e}")
+
+    def fail(self, text):
+        if self.running:            # a camera we already let go of has nothing to report
+            self.bridge.camera_error.emit(text)
 
     def _loop(self):
         cap = cv2.VideoCapture(self.index, cv2.CAP_AVFOUNDATION)
@@ -58,8 +76,7 @@ class CameraThread(threading.Thread):
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not cap.isOpened():
-            self.bridge.camera_error.emit(
-                "The camera did not open. Check access: System Settings → Privacy & Security → Camera.")
+            self.fail("The camera did not open.\nPress Connect camera to try again.")
             return
         detectors = {}
         previous, changed, fps_t, frames, fps = None, time.time(), time.time(), 0, 0.0
@@ -69,7 +86,8 @@ class CameraThread(threading.Thread):
             if not ok:
                 failures += 1
                 if failures > 50:
-                    self.bridge.camera_error.emit("The camera stopped sending a picture.")
+                    logging.info("camera lost: no frames")
+                    self.fail(LOST_CAMERA)
                     break
                 time.sleep(0.05)
                 continue
@@ -77,14 +95,19 @@ class CameraThread(threading.Thread):
             now = time.time()
             thumb = image[::16, ::16]
             if previous is None or previous.shape != thumb.shape or (thumb != previous).any():
+                self.live = self.live or previous is not None
                 changed = now
             previous = thumb.copy()
+            if self.live and now - changed > FROZEN_AFTER:
+                logging.info("camera lost: the picture froze")
+                self.fail(LOST_CAMERA)
+                break
             mode = self.s.mode
             if mode not in detectors:
                 try:
                     detectors[mode] = vision.PersonDetector() if mode == "person" else vision.FaceDetector()
                 except Exception as e:
-                    self.bridge.camera_error.emit(f"The detector failed to start: {e}")
+                    self.fail(f"The detector failed to start: {e}")
                     break
             boxes = detectors[mode](image)
             h, w = image.shape[:2]
@@ -110,7 +133,8 @@ class Preview(QWidget):
         self.image = self.view = None
         self.boxes = []
         self.armed = False
-        self.message = "Choose a camera"
+        self.message = NO_CAMERA
+        self.zone = None                 # (shooting camera's Lens, phone's horizontal angle, caption)
         self.setMinimumSize(640, 360)
         self.setCursor(Qt.CrossCursor)
 
@@ -140,6 +164,7 @@ class Preview(QWidget):
             p.drawImage(r, self.image)
         k = r.width() / (self.image.width() if self.image else 16)
 
+        self._paint_zone(p, r)
         p.setPen(QPen(QColor(255, 255, 255, 60), 1, Qt.DashLine))
         for f in (1 / 3, 2 / 3):
             p.drawLine(QPointF(r.x() + r.width() * f, r.top()), QPointF(r.x() + r.width() * f, r.bottom()))
@@ -156,18 +181,53 @@ class Preview(QWidget):
             p.setPen(Qt.NoPen)
             p.drawEllipse(QPointF(r.x() + self.view.point[0] * k, r.y() + self.view.point[1] * k), 5, 5)
 
-        c = QPointF(r.x() + r.width() * self.s.target_x, r.y() + r.height() * self.s.target_y)
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(theme.BLUE), 2))
-        p.drawEllipse(c, 16, 16)
-        p.drawLine(c + QPointF(-26, 0), c + QPointF(-8, 0))
-        p.drawLine(c + QPointF(8, 0), c + QPointF(26, 0))
-        p.drawLine(c + QPointF(0, -26), c + QPointF(0, -8))
-        p.drawLine(c + QPointF(0, 8), c + QPointF(0, 26))
+        if self.image and not self.message:
+            c = QPointF(r.x() + r.width() * self.s.target_x, r.y() + r.height() * self.s.target_y)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(theme.BLUE), 2))
+            p.drawEllipse(c, 16, 16)
+            p.drawLine(c + QPointF(-26, 0), c + QPointF(-8, 0))
+            p.drawLine(c + QPointF(8, 0), c + QPointF(26, 0))
+            p.drawLine(c + QPointF(0, -26), c + QPointF(0, -8))
+            p.drawLine(c + QPointF(0, 8), c + QPointF(0, 26))
 
         if self.message:
             p.setPen(QColor(theme.MUTED_FG))
             p.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self.message)
+
+    def _paint_zone(self, p, r):
+        """The part of the phone's picture that the shooting camera records."""
+        if not (self.image and not self.message and self.zone and self.s.zone_on):
+            return
+        lens, phone_h, caption = self.zone
+        z = optics.zone(lens, phone_h, self.image.width() / self.image.height(),
+                        self.s.zone_shift_x / 100, -self.s.zone_shift_y / 100)
+        if z is None:
+            return
+        w, h = r.width() * z.width, r.height() * z.height
+        centre = QPointF(r.center().x() + z.shift_x * r.width(), r.center().y() + z.shift_y * r.height())
+        box = QRectF(centre.x() - w / 2, centre.y() - h / 2, w, h)
+        shade = QPainterPath()
+        shade.setFillRule(Qt.OddEvenFill)
+        shade.addRect(r)
+        shade.addRect(box.intersected(r))
+        p.fillPath(shade, QColor(0, 0, 0, 110))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(theme.AMBER), 2))
+        p.drawRect(box)
+        text = caption + ("  ·  wider than the phone sees" if z.wider else "")
+        shown = box.intersected(r)
+        font = p.font()
+        font.setPointSizeF(max(9.0, font.pointSizeF()))
+        p.setFont(font)
+        tw = p.fontMetrics().horizontalAdvance(text) + 14
+        tag = QRectF(shown.left() + 6, shown.bottom() - 28, min(tw, shown.width() - 12), 22)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 170))
+        p.drawRoundedRect(tag, 5, 5)
+        p.setPen(QColor(theme.AMBER))
+        p.drawText(tag, Qt.AlignCenter, p.fontMetrics().elidedText(text, Qt.ElideRight, int(tag.width()) - 8))
+        p.setBrush(Qt.NoBrush)                      # the boxes after this are outlines
 
     def mousePressEvent(self, event):
         r = self._rect()
@@ -177,8 +237,11 @@ class Preview(QWidget):
         y = (event.position().y() - r.y()) / r.height()
         if event.button() == Qt.RightButton and self.image:
             self.pick.emit(x * self.image.width(), y * self.image.height())
-        elif event.button() == Qt.LeftButton:
-            self.aim.emit(x, y)
+
+    def mouseDoubleClickEvent(self, event):
+        r = self._rect()
+        if event.button() == Qt.LeftButton and r.contains(event.position()):
+            self.aim.emit((event.position().x() - r.x()) / r.width(), (event.position().y() - r.y()) / r.height())
 
 
 class Window(QMainWindow):
@@ -190,6 +253,9 @@ class Window(QMainWindow):
         self.rig = Rig(settings, emit=lambda kind, data=None: self.bridge.rig.emit(kind, data))
         self.tracker = Tracker(settings)
         self.camera = None
+        self.camera_id = None                    # the one that is open now
+        self.camera_info = None                  # its entry of vision.list_cameras (name, model)
+        self.preferred_camera = settings.camera_id
         self.units = []
         self.info = None
         self.sliders = {}
@@ -224,6 +290,7 @@ class Window(QMainWindow):
         self.framing = theme.Segmented([f"{name}  ({i + 1})" for i, (name, _) in enumerate(FRAMING)])
         self.framing.chosen.connect(self.frame_subject)
         left.addWidget(self.framing)
+        left.addWidget(self._manual_panel())
 
         buttons = QHBoxLayout()
         buttons.setSpacing(12)
@@ -237,16 +304,16 @@ class Window(QMainWindow):
 
         # right: tabs
         side = QWidget()
-        side.setFixedWidth(440)
+        side.setFixedWidth(470)
         right = QVBoxLayout(side)
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(12)
         layout.addWidget(side)
-        self.tabs = theme.Segmented(["Devices", "Tracking", "Motion", "Slider", "Focus"])
+        self.tabs = theme.Segmented(["Devices", "Tracking", "Motion", "Slider", "Focus", "Draw", "Safety"])
         right.addWidget(self.tabs)
         self.pages = QStackedWidget()
         right.addWidget(self.pages, 1)
-        for build in (self._devices_tab, self._tracking_tab, self._motion_tab, self._slider_tab, self._focus_tab):
+        for build in (self._devices_tab, self._tracking_tab, self._motion_tab, self._slider_tab, self._focus_tab, self._draw_tab, self._safety_tab):
             area = QScrollArea()
             area.setWidgetResizable(True)
             area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -268,6 +335,7 @@ class Window(QMainWindow):
         self.bridge.camera_access.connect(self.on_camera_access)
         self.apply_connected(None)
         self.set_target(self.s.target_x, self.s.target_y)
+        self.update_zone()
         if live:
             self.rig.start()
             QTimer.singleShot(300, lambda: vision.request_camera_access(self.bridge.camera_access.emit))
@@ -276,9 +344,47 @@ class Window(QMainWindow):
             self.autosave.timeout.connect(self.s.save)
             self.autosave.start(5000)
 
+    def _manual_panel(self):
+        panel = theme.Card("Manual control", "Position the head before tracking. ▶ must turn the camera "
+                                             "right and ▲ up: fix it with the switches if not.")
+        self.manual_panel = panel
+        row = QHBoxLayout()
+        row.setSpacing(18)
+        self.pan_stick, self.tilt_stick = theme.Stick(), theme.Stick(vertical=True)
+        for stick in (self.pan_stick, self.tilt_stick):
+            stick.moved.connect(lambda _: self.rig.hand(self.pan_stick.value, self.tilt_stick.value))
+        for title, stick, stretch in (("Pan", self.pan_stick, 1), ("Tilt", self.tilt_stick, 0)):
+            column = QVBoxLayout()
+            column.addStretch(1)
+            column.addWidget(stick, 0, Qt.AlignVCenter if stretch == 0 else Qt.Alignment())
+            column.addWidget(theme.label(title, "muted"), 0, Qt.AlignHCenter)
+            column.addStretch(1)
+            row.addLayout(column, stretch)
+        switches = QVBoxLayout()
+        for text, key in (("Invert pan", "invert_pan"), ("Invert tilt", "invert_tilt"),
+                          ("Swap pan and tilt", "swap_axes")):
+            line = self.check(text, key)
+            line.toggled.connect(lambda _: self.stop_all())
+            line.setFixedWidth(190)
+            switches.addWidget(line)
+        row.addLayout(switches)
+        panel.body.addLayout(row)
+        return panel
+
     # ---- tabs --------------------------------------------------------------
 
+    def _draw_tab(self):
+        self.draw_tab = DrawTab(self)
+        return self.draw_tab
+
+    def _safety_tab(self):
+        self.safety_tab = SafetyTab(self)
+        return self.safety_tab
+
     def show_tab(self, index):
+        focused = QApplication.focusWidget()
+        if focused is not None:
+            focused.clearFocus()             # a hidden text field must not swallow Space
         self.tabs.select(index)
         self.pages.setCurrentIndex(index)
 
@@ -294,8 +400,8 @@ class Window(QMainWindow):
         return page
 
     def _devices_tab(self):
-        devices = theme.Card("Nearby devices", "Tick a head and, if you want, modules to group with it. "
-                                               "A head on its own is fine too.")
+        devices = theme.Card("Nearby devices", "Tick what should work together: one unit, or a head with another "
+                                               "head or modules. Any edelkrone combination can be tried.")
         self.unit_list = QListWidget()
         self.unit_list.setFocusPolicy(Qt.NoFocus)
         self.unit_list.setMinimumHeight(150)
@@ -305,14 +411,20 @@ class Window(QMainWindow):
         self.disconnect_button = theme.button("Disconnect", on_click=self.rig.disconnect)
         devices.row(self.scan_button, self.connect_button, self.disconnect_button)
         self.group_label = devices.add(theme.label(wrap=True))
-        devices.add(theme.label("A head and slider group cannot be split from software: it lasts while the "
-                                "modules stay switched on.", "muted", wrap=True))
+        devices.add(theme.label("A group cannot be split from software: it lasts while the units stay "
+                                "switched on.", "muted", wrap=True))
 
         camera = theme.Card("Camera", "It must sit on the head and move with it.")
         self.camera_box = QComboBox()
-        self.camera_box.activated.connect(lambda _: self.open_camera())
+        self.camera_box.activated.connect(
+            lambda _: (setattr(self, "preferred_camera", self.camera_box.currentData()["id"]), self.update_zone()))
         camera.add(self.camera_box)
+        self.camera_connect = theme.button("Connect camera", "primary", self.connect_camera)
+        self.camera_disconnect = theme.button("Disconnect camera", on_click=self.disconnect_camera)
+        self.camera_disconnect.setEnabled(False)
+        camera.row(self.camera_connect, self.camera_disconnect)
         camera.add(theme.button("Refresh camera list", on_click=self.refresh_cameras))
+        self.camera_status = camera.add(theme.label("Not connected.", "muted", wrap=True))
         return self._page(devices, camera)
 
     def _tracking_tab(self):
@@ -333,7 +445,7 @@ class Window(QMainWindow):
         what.add(self.body_box)
         what.add(theme.label("Several people: right-click (two fingers) the one to follow.", "muted", wrap=True))
 
-        where = theme.Card("Position in frame", "Pick a spot here or click the picture.")
+        where = theme.Card("Position in frame", "Pick a spot here or double-click the picture.")
         grid = QGridLayout()
         grid.setSpacing(6)
         xs, ys = (1 / 3, 0.5, 2 / 3), (1 / 3, 0.5, 2 / 3)
@@ -373,8 +485,6 @@ class Window(QMainWindow):
         limits = theme.Card("Travel limits", "Measured from where tracking was switched on.")
         limits.add(self.slider("Pan, degrees", "pan_range", 10, 170, 5))
         limits.add(self.slider("Tilt, degrees", "tilt_range", 5, 60, 5))
-        limits.add(self.check("Invert pan", "invert_pan"))
-        limits.add(self.check("Invert tilt", "invert_tilt"))
         return self._page(presets, feel, limits)
 
     def _slider_tab(self):
@@ -399,7 +509,8 @@ class Window(QMainWindow):
         rail.row(theme.button("Mark near end", on_click=lambda: self.rig.mark_end("toward")),
                  theme.button("Mark far end", on_click=lambda: self.rig.mark_end("away")))
         rail.add(theme.button("Move to the middle", on_click=self.slide_middle))
-        self.slider_page = self._page(follow, rail)
+        self.keys_card = KeysCard(self)
+        self.slider_page = self._page(self.keys_card, follow, rail)
         return self.slider_page
 
     def _focus_tab(self):
@@ -483,55 +594,104 @@ class Window(QMainWindow):
         self.s.mode = self.mode_box.currentData()
         self.tracker.reset()
 
+    def update_zone(self):
+        """Recomputes the safety zone: the shooting camera's lens against the phone's view."""
+        info = self.camera_info or self.camera_box.currentData() or {}
+        image = self.preview.image
+        lens, phone_h = self.safety_tab.refresh(info.get("model"), image.width() / image.height() if image else 16 / 9)
+        self.preview.zone = (lens, phone_h, f"Camera · {lens.focal:g} mm · {lens.h_fov:.1f}° × {lens.v_fov:.1f}°") \
+            if lens.valid and phone_h > 0 else None
+        self.preview.update()
+
     def refresh_cameras(self):
+        """Fills the list with what macOS sees. Opens nothing: a phone is only woken by Connect camera."""
         try:
             cameras = vision.list_cameras()
         except Exception as e:
-            self.on_camera_error(f"The camera list is not available: {e}")
-            return
-        current = self.camera_box.currentData()
-        wanted = current["id"] if current else self.s.camera_id
-        self.camera_box.clear()
-        for c in cameras:
-            self.camera_box.addItem(c["name"], c)
+            self.say(f"The camera list is not available: {e}")
+            return None
         ids = [c["id"] for c in cameras]
-        if wanted in ids:
-            self.camera_box.setCurrentIndex(ids.index(wanted))
-        else:
+        if self.camera and self.camera_id not in ids:
+            logging.info("camera gone")
+            self.disconnect_camera(LOST_CAMERA)
+        shown = [self.camera_box.itemData(i) for i in range(self.camera_box.count())]
+        if cameras != shown and not self.camera_box.view().isVisible():
+            self.camera_box.clear()
+            for c in cameras:
+                self.camera_box.addItem(c["name"], c)
             phone = next((i for i, c in enumerate(cameras) if "iPhone" in c["name"]), 0)
-            self.camera_box.setCurrentIndex(phone)
-        self.open_camera()
+            self.camera_box.setCurrentIndex(
+                ids.index(self.preferred_camera) if self.preferred_camera in ids else phone)
+        self.show_camera_status(cameras)
+        self.update_zone()
+        return cameras
 
-    def open_camera(self):
-        camera = self.camera_box.currentData()
-        if camera is None:
-            return
-        self.stop_all()
+    def show_camera_status(self, cameras):
         if self.camera:
-            self.camera.running = False
-            self.camera.join(timeout=3.0)
-        self.s.camera_id = camera["id"]
-        self.tracker.reset()
-        self.preview.image, self.preview.boxes, self.preview.view = None, [], None
+            name = next((c["name"] for c in cameras if c["id"] == self.camera_id), "camera")
+            text = f"Connected: {name}"
+        elif any("iPhone" in c["name"] for c in cameras):
+            text = "Not connected. iPhone is available."
+        else:
+            text = "Not connected. No iPhone in sight: plug it in or bring it near, unlocked."
+        self.camera_status.setText(text)
+
+    def connect_camera(self):
+        chosen = self.camera_box.currentData()
+        if chosen:
+            self.preferred_camera = chosen["id"]
+        cameras = self.refresh_cameras()     # OpenCV numbers shift when cameras come and go
+        if not cameras:
+            self.say("No camera found.")
+            return
+        camera = next((c for c in cameras if chosen and c["id"] == chosen["id"]), None)
+        if camera is None:
+            self.say(f"{chosen['name']} is gone. Choose a camera again." if chosen else "Choose a camera.")
+            return
+        self.disconnect_camera()
+        self.s.camera_id = self.camera_id = camera["id"]
+        self.camera_info = camera
+        logging.info("camera connect: %s", camera["name"])
         self.preview.message = "Opening the camera…"
         self.preview.update()
         self.camera = CameraThread(camera["index"], self.s, self.tracker, self.rig, self.bridge)
+        self.camera.name = camera["name"]
         self.camera.start()
+        self.camera_disconnect.setEnabled(True)
+        self.show_camera_status(cameras)
+
+    def disconnect_camera(self, message=NO_CAMERA):
+        """Stops tracking and lets go of the camera."""
+        if self.rig.drawing:
+            self.rig.disarm()                # a drawing does not use this camera: let it finish
+        else:
+            self.stop_all()
+        if self.camera:
+            self.camera.running = False
+            self.camera.join(timeout=3.0)
+            self.camera = None
+        self.tracker.reset()
+        self.camera_info = None
+        self.preview.image, self.preview.boxes, self.preview.view = None, [], None
+        self.preview.message = message
+        self.preview.update()
+        self.camera_disconnect.setEnabled(False)
+        self.camera_status.setText("Not connected.")
+        self.fps_badge.setText("– fps")
+        self.badge(self.state_badge, "Tracking off", theme.MUTED_FG)
 
     def connect_selected(self):
         chosen = [self.unit_list.item(i).data(Qt.UserRole) for i in range(self.unit_list.count())
                   if self.unit_list.item(i).checkState() == Qt.Checked]
-        heads = [u for u in chosen if u["head"]]
-        if len(heads) > 1:
-            self.say("Tick one head only.")
+        why_not = grouping.problem(chosen)
+        if why_not:
+            self.say(why_not)
+            self.group_label.setText(why_not)
             return
-        if not chosen:
-            self.say("Tick at least one device.")
-            return
-        main = heads[0] if heads else chosen[0]
-        modules = [u["mac"] for u in chosen if u is not main]
+        main, others = grouping.split(chosen)
+        modules = [u["mac"] for u in others]
         self.s.head_mac, self.s.module_macs = main["mac"], modules
-        self.say(f"Connecting to {main['name']}…")
+        self.say("Connecting to " + " + ".join(u["name"] for u in [main, *others]) + "…")
         self.rig.connect(main["mac"], modules)
 
     def toggle_arm(self):
@@ -544,6 +704,8 @@ class Window(QMainWindow):
             self.rig.arm()
 
     def stop_all(self):
+        for stick in (self.pan_stick, self.tilt_stick):
+            stick.release()
         self.rig.stop()
 
     def slide_middle(self):
@@ -575,10 +737,13 @@ class Window(QMainWindow):
         widget.setText(f'<span style="color:{colour}">●</span>&nbsp; {text}')
 
     def on_frame(self, image, boxes, view, fps):
-        if self.camera:
-            self.camera.pending = False
+        if self.camera is None:          # a late frame after Disconnect camera
+            return
+        self.camera.pending = False
         self.preview.armed = self.rig.armed
         self.preview.show_frame(image, boxes, view)
+        if not self.camera.live and time.time() - self.camera.started > WAIT_HINT_AFTER:
+            self.preview.message = NOT_LIVE + ("\n\n" + SONY_HINT if "Sony" in self.camera.name else "")
         if self.rig.armed:
             self.badge(self.state_badge, STATE_TEXT.get(view.state, view.state),
                        STATE_COLOUR.get(view.state, theme.MUTED_FG))
@@ -590,16 +755,16 @@ class Window(QMainWindow):
         logging.info("camera access: %s", granted)
         if granted:
             self.refresh_cameras()
+            self.camera_watch = QTimer(self)        # a phone that shows up appears in the list
+            self.camera_watch.timeout.connect(self.refresh_cameras)
+            self.camera_watch.start(2000)
         else:
             self.on_camera_error("No camera access. Allow it in System Settings → Privacy & Security → "
                                  "Camera → edelkrone Tracker, then restart the app.")
 
     def on_camera_error(self, text):
         logging.error("camera: %s", text)
-        self.stop_all()
-        self.preview.image, self.preview.boxes, self.preview.view = None, [], None
-        self.preview.message = text
-        self.preview.update()
+        self.disconnect_camera(text)
 
     def on_rig(self, kind, data):
         if kind in ("error", "connected", "disconnected", "armed", "units"):
@@ -614,8 +779,14 @@ class Window(QMainWindow):
         elif kind == "armed":
             self.arm_button.setText("Pause tracking  (T)" if data else "Start tracking  (T)")
             self.preview.armed = data
+        elif kind == "keys":
+            self.keys_card.on_progress(data)
+        elif kind == "keys_done":
+            logging.info("rig keys_done: %s", data)
+            self.keys_card.on_done(data)
         elif kind == "status":
             if data["slide"] is not None:
+                self.keys_card.on_position(data["slide"])
                 window = data["window"]
                 edges = f"  ·  range {window[0]:.1f} … {window[1]:.1f}" if window else ""
                 self.rail_label.setText(f"Position: {data['slide']:.1f} cm{edges}")
@@ -626,6 +797,11 @@ class Window(QMainWindow):
             self.say(f"Focus: {data:.0f} %")
         elif kind == "laser":
             self.say("Laser on" if data else "Laser off")
+        elif kind == "draw":
+            self.draw_tab.on_progress(data)
+        elif kind == "draw_done":
+            logging.info("rig draw_done: %s", data)
+            self.draw_tab.on_done(data)
         elif kind == "busy":
             busy = bool(data)
             self.scan_button.setEnabled(not busy)
@@ -641,18 +817,20 @@ class Window(QMainWindow):
 
     def show_units(self, units):
         self.unit_list.clear()
-        wanted = {self.s.head_mac, *self.s.module_macs}
-        for u in sorted(units, key=lambda u: not u["head"]):
+        ticked = grouping.suggested(units, {self.s.head_mac, *self.s.module_macs})
+        for u in sorted(units, key=lambda u: (not u["head"], bool(u.get("tilted")))):
             signal = "" if u["signal"] is None else f" · {u['signal']} dBm"
-            group = f" · {u['layout']}" if u["layout"] not in ("", "none") else ""
-            kind = "Head" if u["head"] else "Module"
-            item = QListWidgetItem(f"{u['name']}\n{kind}{signal}{group} · {u['mac']}")
+            group = f" · {u['layout']}" if grouping.is_grouped(u) else ""
+            joined = f" + {', '.join(u['modules'])}" if u["modules"] else ""
+            item = QListWidgetItem(f"{u['name']}{joined}\n{grouping.role(u)}{signal}{group} · {u['mac']}")
             item.setData(Qt.UserRole, u)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked if u["mac"] in wanted else Qt.Unchecked)
+            item.setCheckState(Qt.Checked if u["mac"] in ticked else Qt.Unchecked)
             self.unit_list.addItem(item)
         if not units:
             self.say("No devices found. Switch them on and close the edelkrone app on your phone.")
+        if self.info is None and grouping.advice(units):
+            self.group_label.setText(grouping.advice(units))
 
     def apply_connected(self, info):
         self.info = info
@@ -665,9 +843,12 @@ class Window(QMainWindow):
             self.group_label.setText("Nothing is connected.")
             self.badge(self.device_badge, "Not connected", theme.MUTED_FG)
         self.disconnect_button.setEnabled(bool(info))
+        self.pan_stick.setEnabled("pan" in axes)
+        self.tilt_stick.setEnabled("tilt" in axes)
         self.slider_page.setEnabled("slide" in axes)
         self.focus_group.setEnabled(bool(info and info["focus"]))
         self.laser_group.setEnabled(bool(info and info["laser"]))
+        self.draw_tab.set_device(info)
 
     def closeEvent(self, event):
         self.stop_all()

@@ -6,19 +6,25 @@ Safety built in:
   * pan/tilt stay inside a range around where tracking was switched on
   * the slider slows and stops at its limits
   * stop() works at any moment, also while a long job is running
+  * a drawing ends with the laser off: on stop, on any error and on disconnect
+  * keypoints: the slider stops at its end, at a turn, when it is blocked or when the position is lost
 """
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
 from contextlib import suppress
+from types import SimpleNamespace
 
+from . import grouping, keys
 from .settings import Settings
 from .tracking import Command
 
 PERIOD = 0.1
 JOG_SPEED = 0.25
+HAND_SPEED = 0.35          # head speed with a stick pushed all the way
 JOG_MAX_SECONDS = 60.0
 LASER_SECONDS = 10.0
 RAIL_MARGIN = 2.0
@@ -26,10 +32,6 @@ RAIL_MARGIN = 2.0
 
 def wrap(deg: float) -> float:
     return (deg + 180.0) % 360.0 - 180.0
-
-
-def is_head(name: str) -> bool:
-    return name.startswith(("Head", "Pan", "Gimbal"))
 
 
 class Rig:
@@ -44,6 +46,9 @@ class Rig:
         self._stamp = 0.0
         self._jog = 0
         self._jog_since = 0.0
+        self._hand = (0.0, 0.0)          # manual sticks: pan, tilt, -1..1
+        self._hand_stamp = 0.0
+        self._traced = 0.0
         self._driving = False
         self._origin = None
         self._slide_start = None
@@ -52,6 +57,11 @@ class Rig:
         self._flipped = 0.0
         self._tilt_sign, self._tilt_best = -1, 1e9
         self._laser_until = 0.0
+        self._plot = None                # a drawing in progress (engine.draw.Plot)
+        self._keys = None                # keypoints being driven (engine.keys.Player)
+        self._keys_told = 0.0
+        self._lit = False                # laser state during a drawing
+        self._plot_told = 0.0
         self._last_status = 0.0
         self._jobs: queue.Queue = queue.Queue()
         self._alive = True
@@ -70,14 +80,20 @@ class Rig:
     # ---- requests (any thread) -------------------------------------------------
 
     def scan(self):
+        self.cancel_keys()
+        self.cancel_draw()
         self.disarm()
         self._jobs.put(("scan", self._scan))
 
     def connect(self, head_mac: str, module_macs: list[str]):
+        self.cancel_keys()
+        self.cancel_draw()
         self.disarm()
         self._jobs.put(("connect", lambda: self._connect(head_mac, list(module_macs))))
 
     def disconnect(self):
+        self.cancel_keys()
+        self.cancel_draw()
         self.disarm()
         self._jobs.put(("disconnect", self._disconnect))
 
@@ -85,6 +101,7 @@ class Rig:
         if self.device is None:
             self.emit("error", "Connect a device first.")
             return False
+        self.cancel_draw()
         self._origin = None
         self._sweep_dir = 0
         self._jog = 0
@@ -101,8 +118,11 @@ class Rig:
 
     def stop(self):
         """Stop everything, now."""
+        self.cancel_keys()
+        self.cancel_draw()
         self.disarm()
         self._jog = 0
+        self._hand = (0.0, 0.0)
         self._laser_until = min(self._laser_until, time.monotonic()) if self._laser_until else 0.0
         device = self.device
         if device is not None:
@@ -112,27 +132,92 @@ class Rig:
         self._cmd = cmd
         self._stamp = time.monotonic()
 
+    def hand(self, pan: float, tilt: float):
+        """Manual sticks. Must be repeated while held: a value older than 0.5 s is dropped."""
+        if pan or tilt:
+            self.cancel_draw()
+            self.disarm()
+            self._hand_stamp = time.monotonic()
+        self._hand = (pan, tilt)
+
     def jog(self, direction: int):
         """Hold-to-drive slider: -1, 0, +1. No limits, so it is only for measuring the rail."""
         if direction:
+            self.cancel_keys()
+            self.cancel_draw()
             self.disarm()
             self._jog_since = time.monotonic()
         self._jog = direction
 
     def slide_to(self, cm: float):
+        self.cancel_keys()
+        self.cancel_draw()
         self.disarm()
         self._jobs.put(("slide", lambda: self._slide_to(cm)))
 
     def focus_setup(self):
+        self.cancel_draw()
         self.disarm()
         self._jobs.put(("focus", self._focus_setup))
 
     def focus_to(self, percent: float):
+        self.cancel_draw()
         self._jobs.put(("focus", lambda: self._focus_to(percent)))
 
     def laser(self):
+        self.cancel_draw()
         self.disarm()
         self._jobs.put(("laser", self._laser_on))
+
+    def draw(self, plot) -> bool:
+        """Drive the head along a drawing. The spot it points at now is the centre."""
+        if self.device is None or not {"pan", "tilt"} <= self.axes:
+            self.emit("error", "Drawing needs a device with pan and tilt.")
+            return False
+        if plot.light and not self._has_laser():
+            self.emit("error", "This device has no laser. Connect the HeadPLUS.")
+            return False
+        self.cancel_draw()
+        self.cancel_keys()
+        self.disarm()                    # no move.stop() here: it would cut into the first nudge
+        self._jog = 0
+        self._hand = (0.0, 0.0)
+        self._plot = plot
+        return True
+
+    @property
+    def drawing(self) -> bool:
+        return self._plot is not None
+
+    def cancel_draw(self):
+        plot = self._plot
+        if plot is not None:
+            plot.cancelled = True
+
+    def play_keys(self, plan: keys.Plan) -> bool:
+        """Drive the slider through the keypoints. Head tracking, if on, goes on at the same time."""
+        if self.device is None or "slide" not in self.axes:
+            self.emit("error", "Keypoints need a slider or a jib boom.")
+            return False
+        self.cancel_draw()
+        why = keys.problem(plan, self.slide_window())
+        if why:
+            self.emit("error", why)
+            return False
+        self._jog = 0
+        self._keys = keys.Player(plan)
+        return True
+
+    @property
+    def keys_running(self) -> bool:
+        return self._keys is not None
+
+    def cancel_keys(self):
+        if self._keys is not None and not self._keys.done:
+            self._keys.fail("")
+
+    def _has_laser(self) -> bool:
+        return "target" in {c.name.lower() for c in self.device.info.capabilities}
 
     def mark_end(self, which: str):
         """Remember where the slider is now as one end of its working range."""
@@ -188,14 +273,22 @@ class Rig:
         except Exception as e:
             self.disarm()
             self._jog = 0
+            self.cancel_draw()
+            self._end_plot()
+            self.cancel_keys()
+            self._end_keys()
             self.emit("error", f"Device link: {type(e).__name__}: {e}")
             with suppress(Exception):
                 self.device.move.stop()
 
     def drive(self, now: float):
         """One step: decide what to send and send it."""
+        if self._plot is not None:
+            self._drive_plot(now)
+            return
         axes = {}
         fresh = now - self._stamp < 0.5
+        player = self._keys_speed(now)       # None: no keypoint run, else the slide speed
         if self.armed:
             cmd = self._cmd if fresh else Command()
             if cmd.search:
@@ -210,17 +303,108 @@ class Rig:
             for name, value in (("pan", pan), ("tilt", tilt), ("slide", slide)):
                 if name in self.axes:
                     axes[name] = value
+        elif any(self._hand) and now - self._hand_stamp < 0.5:
+            inverted = (self.s.invert_pan, self.s.invert_tilt)     # same sense as tracking
+            for name, value, invert in zip(("pan", "tilt"), self._hand, inverted):
+                if name in self.axes:
+                    axes[name] = value * HAND_SPEED * (-1 if invert else 1)
         elif self._jog and "slide" in self.axes and now - self._jog_since < JOG_MAX_SECONDS:
             axes = {"slide": self._jog * JOG_SPEED}
+        if player is not None and "slide" in self.axes:      # the keypoints decide the slider, not the follow
+            axes["slide"] = player
+        if self.armed and now - self._traced > 1.0:           # for finding out what went wrong
+            self._traced = now
+            pose = self._pose()
+            logging.info("drive %s | pan %s tilt %s", {k: round(v, 2) for k, v in axes.items()},
+                         pose.pan_deg, pose.tilt_deg)
+        self._send(axes)
+
+    def _keys_speed(self, now: float):
+        """The slide speed of the keypoint run, or None when there is none."""
+        player = self._keys
+        if player is None:
+            return None
+        pos = self._slide_pos()
+        speed = 0.0 if player.done else player.step(now, pos)
+        window = self.slide_window()
+        if not player.done and pos is not None and window is not None and (
+                (speed > 0 and pos >= window[1]) or (speed < 0 and pos <= window[0])):
+            player.fail("The slider reached the end of its range. Stopped.")
+        if player.done:
+            self._end_keys()
+            return None
+        if now - self._keys_told >= 0.2:
+            self._keys_told = now
+            self.emit("keys", {"phase": player.phase, "index": player.index, "target": player.target,
+                               "position": pos, "speed": speed})
+        return speed
+
+    def _end_keys(self):
+        player, self._keys = self._keys, None
+        if player is None:
+            return
+        if player.error:
+            self.emit("error", player.error)
+        self.emit("keys_done", {"ok": player.finished, "error": player.error})
+
+    def _send(self, axes: dict):
         if axes:
+            if self.s.swap_axes:
+                axes = {{"pan": "tilt", "tilt": "pan"}.get(k, k): v for k, v in axes.items()}
             self.device.move.joystick(**axes)
             self._driving = True
         elif self._driving:
             self._driving = False
             self.device.move.stop()
 
+    def _drive_plot(self, now: float):
+        plot = self._plot
+        if self._laser_until:                    # the aiming laser is still on
+            self._laser_off()
+        pose = self._pose()
+        right, up = plot.step(now, pose.pan_deg, pose.tilt_deg)
+        if plot.done:
+            self._end_plot()
+            return
+        if plot.laser != self._lit:              # before the motors: out first, then stop
+            self._light(plot.laser)
+        axes = {}
+        if right or up:
+            axes = {"pan": right * (-1 if self.s.invert_pan else 1),
+                    "tilt": up * (-1 if self.s.invert_tilt else 1)}
+        self._send(axes)
+        if now - self._plot_told >= 0.1:
+            self._plot_told = now
+            self.emit("draw", {"phase": plot.phase, "position": plot.position, "lit": plot.laser,
+                               "progress": plot.progress, "countdown": plot.countdown,
+                               "seconds": plot.seconds})
+
+    def _light(self, on: bool):
+        self._lit = on
+        self._learn("LASER_ON" if on else "ABORT")
+
+    def _end_plot(self):
+        plot, self._plot = self._plot, None
+        if plot is None:
+            return
+        if self._lit:
+            self._safely(lambda: self._light(False))
+            self._lit = False
+        self._driving = False
+        if self.device is not None:
+            self._safely(self.device.move.stop)
+        if plot.error:
+            self.emit("error", plot.error)
+        rates = [r for r in plot.rate if r]
+        self.emit("draw_done", {"ok": not plot.error and not plot.cancelled, "error": plot.error,
+                                "seconds": plot.seconds, "light": plot.light,
+                                "rate": sum(rates) / len(rates) if len(rates) == 2 else 0.0})
+
     def _pose(self):
-        return self.device.status.pose
+        pose = self.device.status.pose
+        if not self.s.swap_axes:
+            return pose
+        return SimpleNamespace(pan_deg=pose.tilt_deg, tilt_deg=pose.pan_deg, slide_cm=pose.slide_cm)
 
     def _ensure_origin(self):
         pose = self._pose()
@@ -302,17 +486,12 @@ class Rig:
     # ---- jobs ------------------------------------------------------------------
 
     def _scan(self):
-        found = []
-        for u in self.sdk.discover(seconds=6.0):
-            layout = getattr(u.layout, "name", None)
-            found.append({"name": u.name, "mac": u.mac, "signal": u.signal,
-                          "layout": "" if layout is None else layout.lower(),
-                          "modules": list(u.modules), "head": is_head(u.name)})
+        found = grouping.scan(self.sdk)
         if self.device is not None:
             info = self.device.info
             if not any(f["mac"] == info.mac for f in found):
                 found.append({"name": info.name, "mac": info.mac, "signal": None,
-                              "layout": "connected", "modules": list(info.modules), "head": is_head(info.name)})
+                              "layout": "connected", "modules": list(info.modules), "head": grouping.is_head(info.name), "tilted": None})
         self.emit("units", found)
 
     def _connect(self, head_mac, module_macs):
@@ -338,6 +517,9 @@ class Rig:
                                 "laser": "target" in caps})
 
     def _disconnect(self):
+        self.cancel_keys()
+        self._end_keys()
+        self._end_plot()
         device, self.device = self.device, None
         self.axes = set()
         self._slide_start = None

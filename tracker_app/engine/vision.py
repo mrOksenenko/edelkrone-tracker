@@ -26,7 +26,8 @@ def list_cameras() -> list[dict]:
     devices = list(AV.AVCaptureDevice.devicesWithMediaType_(AV.AVMediaTypeVideo))
     devices += list(AV.AVCaptureDevice.devicesWithMediaType_(AV.AVMediaTypeMuxed))
     devices.sort(key=lambda d: str(d.uniqueID()))
-    return [{"index": i, "id": str(d.uniqueID()), "name": str(d.localizedName())} for i, d in enumerate(devices)]
+    return [{"index": i, "id": str(d.uniqueID()), "name": str(d.localizedName()), "model": str(d.modelID() or "")}
+            for i, d in enumerate(devices)]
 
 
 class FaceDetector:
