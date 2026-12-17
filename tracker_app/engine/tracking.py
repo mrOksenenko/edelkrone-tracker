@@ -155,6 +155,11 @@ class Tracker:
         s = self.s
         return (-1.0 if s.invert_pan else 1.0), (-1.0 if s.invert_tilt else 1.0)
 
+    def _dl(self):
+        """The delay and the lag of the head: of the stick, or of the numeric targets."""
+        s = self.s
+        return (s.num_delay, s.num_lag) if s.numeric_follow else (s.head_delay, s.head_lag)
+
     def _committed(self, now):
         """What the head has been told and the picture does not show yet.
 
@@ -162,7 +167,8 @@ class Tracker:
         units of "command times seconds". A command takes `head_delay` to show and then the head gets up to
         speed with a lag, so a head steered by the picture alone always goes on too long."""
         s = self.s
-        delay, lag = max(s.head_delay, 0.0), max(s.head_lag, 0.05)
+        delay, lag = self._dl()
+        delay, lag = max(delay, 0.0), max(lag, 0.05)
         while self.hist and now - self.hist[0][0] > delay + 6 * lag:
             self.hist.popleft()
         pend, speed = [0.0, 0.0], [0.0, 0.0]
@@ -247,7 +253,7 @@ class Tracker:
             gain = (max(s.head_dps, 1.0) / self.half[0], max(s.head_dps, 1.0) / self.half[1])
             pend, speed = self._committed(now)
             tau = min(s.smoothness, SMOOTH_CAP)
-            horizon = HORIZON * (s.head_delay + s.head_lag + tau)
+            horizon = HORIZON * (sum(self._dl()) + tau)
             sent = (self.out[0] * sign_pan, -self.out[1] * sign_tilt)          # as offsets see it
             err = []
             for i, (e, v) in enumerate(((ex, vx), (ey, vy))):

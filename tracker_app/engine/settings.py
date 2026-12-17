@@ -59,6 +59,12 @@ class Settings:
     head_dps: float = 13.0               # deg/s the head turns at full command (measured on the HeadPLUS)
     head_delay: float = 0.5              # s from a command to the head moving, as the picture shows it
     head_lag: float = 0.5                # s the head takes to get up to speed
+    numeric_follow: bool = False         # drive the head and the slider with absolute targets, not with the stick
+    num_delay: float = 0.35              # s from a target to the head moving (numeric follow)
+    num_lag: float = 0.4                 # s the head takes to get on to a moving target (numeric follow)
+    num_lead_deg: float = 8.0            # degrees: how far ahead of the head the target may run
+    num_lead_cm: float = 3.0             # cm: the same for the slider
+    slide_cm_s: float = 4.0              # cm per second the slider is assumed to travel at a full command
     follow_path: float = 0.8             # how much of the subject's own speed the head takes on at once
     lead_time: float = 0.10              # s: aim this far ahead of a moving subject, to make up for the delay
     lag_fix: float = 0.3                 # takes out the steady lag behind a walking subject (0 = off)

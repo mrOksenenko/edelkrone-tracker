@@ -717,7 +717,24 @@ class Window(QMainWindow):
             quality.add(self.slider(text, key, lo, hi, step)).setToolTip(tip)
         quality.row(theme.button("Cinematic", on_click=lambda: self.cinematic(True)),
                     theme.button("Plain", on_click=lambda: self.cinematic(False)))
-        return self._page(presets, feel, model, quality, manual, limits)
+        numeric = theme.Card("Numeric follow (experimental)",
+                             "The head, the slider and the focus all take absolute targets from the tracker, and the "
+                             "firmware plans the way to them. With the stick the head stops for a moment at every "
+                             "focus move; with targets it does not. The head answers a little later, so its delay "
+                             "below is longer. The stick is used again by the manual buttons.")
+        numeric.add(self.check("Follow with targets, not with the stick", "numeric_follow"))
+        for text, key, lo, hi, step, tip in (
+            ("Delay of the head, s", "num_delay", 0.0, 1.2, 0.05, "From a target to the head moving."),
+            ("Time to catch up, s", "num_lag", 0.05, 1.5, 0.05, "How softly the head gets on to a moving target."),
+            ("Target may run ahead, degrees", "num_lead_deg", 2.0, 20.0, 1.0, "The most the target is ahead of the "
+                                                                              "head. Lower is safer, higher keeps up "
+                                                                              "with a runner."),
+            ("Slider speed at full command, cm/s", "slide_cm_s", 0.5, 15.0, 0.5, "How fast the slider is assumed to "
+                                                                                  "go; only sets how fast its target "
+                                                                                  "moves."),
+        ):
+            numeric.add(self.slider(text, key, lo, hi, step)).setToolTip(tip)
+        return self._page(presets, feel, model, numeric, quality, manual, limits)
 
     def _slider_tab(self):
         follow = theme.Card("Follow distance")
@@ -1019,10 +1036,12 @@ class Window(QMainWindow):
                                     "someone who walks about for half a minute and try again.")
             return
         speeds = [head[k] for k in ("pan", "tilt") if k in head]
-        for key, value in (("head_dps", sum(speeds) / len(speeds)), ("head_delay", head["delay"]), ("head_lag", head["lag"])):
+        delay_key, lag_key = ("num_delay", "num_lag") if self.s.numeric_follow else ("head_delay", "head_lag")
+        for key, value in (("head_dps", sum(speeds) / len(speeds)), (delay_key, head["delay"]), (lag_key, head["lag"])):
             slider, lo, step = self.sliders[key]
             slider.setValue(round((value - lo) / step))
-        self.say(f"Head model: {self.s.head_delay:.2f} s delay, {self.s.head_lag:.2f} s lag, {self.s.head_dps:.0f} deg/s.")
+        self.say(f"Head model: {getattr(self.s, delay_key):.2f} s delay, {getattr(self.s, lag_key):.2f} s lag, "
+                 f"{self.s.head_dps:.0f} deg/s.")
 
     def show_report(self):
         path = self.recorder.path if self.recorder.path and not self.recorder.active else telemetry.latest()

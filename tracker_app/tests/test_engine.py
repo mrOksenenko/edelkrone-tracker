@@ -1094,6 +1094,78 @@ def test_the_follower_moves_the_ring_while_the_head_is_still_and_only_big_gaps_w
     assert sent[-1] == ("focus", 57.0)
 
 
+class NumericDevice(FakeDevice):
+    """A head that answers numeric targets: the pose goes to the last target of each axis."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.numeric = []
+        self.polls = []
+        mk = lambda axis: (lambda v: (axis, v))
+        self._session = NS(commands=NS(numeric_pan_move=mk("pan"), numeric_tilt_move=mk("tilt"),
+                                       numeric_slide_move=mk("slide")),
+                           send=lambda c: self.numeric.append(c))
+        self.poll_position = lambda every=0.25: self.polls.append(every)
+
+
+def test_numeric_follow_moves_a_target_ahead_of_the_head_and_never_too_far():
+    s = Settings(numeric_follow=True, head_dps=10.0, num_lead_deg=6.0, slide_follow=True)
+    rig = Rig(s, sdk=object())
+    device = NumericDevice()
+    rig.attach(device)
+    rig.arm()
+    for i in range(10):                                             # full command to the right for a second
+        rig._cmd, rig._stamp = Command(1.0, 0.0, 0.0, 0), 100.0 + i * 0.1
+        rig.drive(100.0 + i * 0.1)
+    pans = [v for a, v in device.numeric if a == "pan"]
+    assert device.sent == [] and device.polls == [0.25, 0.15]      # no stick at all, the position is polled faster
+    assert pans and abs(pans[-1] - (-90.0 + 6.0)) < 1e-6            # capped at the lead
+    assert all(b >= a for a, b in zip(pans, pans[1:]))
+    tilts = [v for a, v in device.numeric if a == "tilt"]
+    assert len(tilts) <= 2                                          # an axis that does not move is not repeated
+    rig.disarm()
+    rig.drive(110.0)                                                # the stick path (stop) takes over again
+    assert device.stops == 1 and rig._num is None and device.polls[-1] == 0.25
+
+
+def test_numeric_follow_leaves_the_slider_alone_when_it_stays_and_respects_the_window():
+    s = Settings(numeric_follow=True, slide_follow=False, slide_min=-1.0, slide_max=1.0)
+    rig = Rig(s, sdk=object())
+    device = NumericDevice()
+    rig.attach(device)
+    rig.arm()
+    for i in range(10):
+        rig._cmd, rig._stamp = Command(0.0, 0.0, 1.0, 0), 100.0 + i * 0.1
+        rig.drive(100.0 + i * 0.1)
+    assert not any(a == "slide" for a, v in device.numeric)
+    s.slide_follow = True
+    for i in range(30):
+        rig._cmd, rig._stamp = Command(0.0, 0.0, 1.0, 0), 102.0 + i * 0.1
+        rig.drive(102.0 + i * 0.1)
+    slides = [v for a, v in device.numeric if a == "slide"]
+    assert slides and max(slides) <= 1.0 + 1e-9
+
+
+def test_with_numeric_follow_the_focus_does_not_wait_for_the_head():
+    s = Settings(numeric_follow=True)
+    rig = Rig(s, sdk=object())
+    device = NumericDevice()
+    sent = []
+    device.focus = NS(_session=NS(commands=NS(numeric_focus_move_percent=lambda p: ("focus", p)),
+                                  send=lambda c: sent.append(c)), percent=lambda: 50.0)
+    rig.attach(device)
+    rig.arm()
+    rig._focus_ok = True
+    rig._focus_last = 50.0
+    now = time.monotonic()
+    rig._busy_t = now
+    rig._focus_sent_t = now - 1.0
+    rig.focus_target(53.0)
+    rig._focus_step(now)
+    rig._focus_join()
+    assert sent == [("focus", 53.0)]
+
+
 if __name__ == "__main__":
     failed = 0
     for name, test in list(globals().items()):

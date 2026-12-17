@@ -67,6 +67,17 @@ to correct for the camera sitting beside the phone.
   `~/Library/Logs/edelkrone Tracker/tracking-*.csv`; *Report on the last session* gives the typical
   offset, how calm the head was and a hint whether pan and tilt turn the right way.
 
+## Numeric follow (experimental)
+
+With the stick, the head stops for about half a second at every focus move: stick and focus are two different kinds
+of command to the firmware. Switch on *Numeric follow* (Motion tab) and the tracker sends **absolute targets** to
+the head, the slider and the focus instead: a target runs ahead of the head at the speed the tracker asks for (never
+further than *Target may run ahead*), and the firmware plans the way to it. Measured on a HeadPLUS V1: with targets
+every 0.2 s along a 6 deg/s wave, 1 % focus steps every 0.5 s made no difference to the head's speed. The head
+answers a target about 0.7 s late, so its delay and lag have their own sliders (and *Learn the head* writes into
+them while the switch is on). The slider speed in cm/s is an assumption (*Slider speed at full command*), not tried.
+The manual sticks and the keypoints still use the stick.
+
 ## Focus follows the person
 
 The focus motor (HeadPLUS with a focus motor) can turn the ring by itself as a tracked person comes closer or

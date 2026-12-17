@@ -33,6 +33,8 @@ FOCUS_SLOW = 0.08           # s: a focus call that takes longer than this is wri
 FOCUS_QUIET = 0.3           # s the head must have been nearly still before the follower moves the ring:
 FOCUS_STILL = 0.15          #   a focus move slows the head down for about half a second (seen in the recordings)
 FOCUS_FORCE = 3.0           # s after which a big enough gap is closed even while the head moves
+NUM_STEP = {"pan": 0.08, "tilt": 0.08, "slide": 0.03}   # degrees / cm: a target that moved less is not sent again
+NUM_KEEPALIVE = 1.0         # s: a target is repeated at least this often while following
 FOCUS_BIG = 3.0             # percent: what counts as a big gap
 RAIL_MARGIN = 2.0
 
@@ -78,6 +80,10 @@ class Rig:
         self._focus_pct = None
         self._focus_spent = 0.0          # s of link time the focus took in this round
         self._focus_thread = None        # the write to the focus motor that is under way
+        self._num = None                 # the numeric targets ahead of the head: {"pan": deg, "tilt": deg, "slide": cm}
+        self._num_t = 0.0
+        self._num_sent = {}              # axis -> (value, time) last sent
+        self._polling = False            # the position is being read on a timer (numeric follow has no stick replies)
         self._busy_t = 0.0               # when the head last had a stick command above FOCUS_STILL
         self._focus_bad = 0              # writes that failed since the last look
         self._focus_err = None
@@ -387,7 +393,10 @@ class Rig:
             pose = self._pose()
             logging.info("drive %s | pan %s tilt %s", {k: round(v, 2) for k, v in axes.items()},
                          pose.pan_deg, pose.tilt_deg)
-        self._send(axes)
+        if self.armed and self.s.numeric_follow and player is None and not direction and axes:
+            self._send_numeric(axes, now)
+        else:
+            self._send(axes)
 
     def _keys_speed(self, now: float):
         """The slide speed of the keypoint run, or None when there is none."""
@@ -417,7 +426,56 @@ class Rig:
             self.emit("error", player.error)
         self.emit("keys_done", {"ok": player.finished, "error": player.error})
 
+    def _send_numeric(self, axes: dict, now: float):
+        """Follows with absolute targets instead of the stick.
+
+        The tracker's speed for each axis moves a target ahead of the head (at that speed, never further than
+        `num_lead_*` ahead of where the head really is) and the target is sent to the firmware, which plans
+        the way to it itself. The focus motor is driven the same way, so the two do not take the head out of
+        the stick mode and stop it. A target that has not moved is not sent again."""
+        device = self.device
+        session = getattr(device, "_session", None) or device.focus._session
+        pose = device.status.pose
+        fields = {"pan": "pan_deg", "tilt": "tilt_deg", "slide": "slide_cm"}
+        if self.s.swap_axes:
+            axes = {{"pan": "tilt", "tilt": "pan"}.get(k, k): v for k, v in axes.items()}
+        if not self._polling:
+            self._polling = True
+            with suppress(Exception):
+                device.poll_position(every=0.15)
+        if self._num is None:
+            self._num = {k: getattr(pose, f) for k, f in fields.items() if getattr(pose, f, None) is not None}
+            self._num_t, self._num_sent = now, {}
+        dt = min(max(now - self._num_t, 0.0), 0.3)
+        self._num_t = now
+        window = self.slide_window()
+        for axis, value in axes.items():
+            here = getattr(pose, fields.get(axis, ""), None)
+            if axis not in self._num or here is None or (axis == "slide" and not self.s.slide_follow):
+                continue
+            if axis == "slide":
+                rate, lead = value * self.s.slide_cm_s, self.s.num_lead_cm
+            else:
+                rate, lead = value * self.s.head_dps, self.s.num_lead_deg
+            target = max(here - lead, min(here + lead, self._num[axis] + rate * dt))
+            if axis == "slide" and window is not None:
+                target = max(window[0], min(window[1], target))
+            self._num[axis] = target
+            last = self._num_sent.get(axis)
+            if last is None or abs(target - last[0]) >= NUM_STEP[axis] or now - last[1] >= NUM_KEEPALIVE:
+                command = {"pan": session.commands.numeric_pan_move, "tilt": session.commands.numeric_tilt_move,
+                           "slide": session.commands.numeric_slide_move}[axis](target)
+                session.send(command)
+                self._num_sent[axis] = (target, now)
+        self._driving = True
+
     def _send(self, axes: dict):
+        self._num = None                                 # the stick takes over: the targets start again from the pose
+        if self._polling:
+            self._polling = False
+            if self.device is not None:
+                with suppress(Exception):
+                    self.device.poll_position()         # back to the usual rate
         if axes:
             if self.s.swap_axes:
                 axes = {{"pan": "tilt", "tilt": "pan"}.get(k, k): v for k, v in axes.items()}
@@ -693,6 +751,8 @@ class Rig:
                 quiet = now - self._busy_t >= FOCUS_QUIET
                 overdue = now - self._focus_sent_t >= FOCUS_FORCE
                 go = (quiet and gap >= max(self.s.focus_deadband, 0.1)) or (overdue and gap >= FOCUS_BIG)
+                if self.s.numeric_follow and self.armed:     # all axes take numeric targets: nothing to wait for
+                    go = gap >= max(self.s.focus_deadband, 0.1)
             if go:
                 if self._focus_send(target):
                     self._focus_last = target
