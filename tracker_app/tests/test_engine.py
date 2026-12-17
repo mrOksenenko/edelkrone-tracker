@@ -1,5 +1,6 @@
 """Checks the tracking and safety logic against a stand-in rig. Touches no hardware."""
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -560,10 +561,44 @@ def test_other_slider_commands_end_a_keypoint_run():
         assert not rig.keys_running
 
 
+def test_slider_buttons_drive_inside_the_range_and_go_stale():
+    rig, device = rig_with(Settings(slide_min=-10.0, slide_max=10.0, slide_hand_speed=0.4))
+    rig.slide_hand(1)
+    for i in range(3):
+        rig.drive(time.monotonic())
+    assert device.sent[-1][2] == 0.4
+    device.pose.slide_cm = 10.5                           # past the end: no further that way
+    rig.drive(time.monotonic())
+    assert device.sent[-1][2] == 0.0
+    rig.slide_hand(-1)
+    rig.drive(time.monotonic())
+    assert device.sent[-1][2] < 0
+    rig._slide_hand = (-1, time.monotonic() - 1.0)         # the button was let go but the release got lost
+    count, stops = len(device.sent), device.stops
+    rig.drive(time.monotonic())
+    assert len(device.sent) == count and device.stops == stops + 1    # nothing more is sent, the device is stopped
+    rig.s.invert_slide_hand = True
+    device.pose.slide_cm = 0.0
+    rig.slide_hand(1)
+    rig.drive(time.monotonic())
+    assert device.sent[-1][2] < 0                          # swapped
+
+
+def test_slider_buttons_beat_keypoints_and_keep_the_head_going():
+    rig, device, plan = keys_rig([10.0, 20.0], "loop", speed=0.5, ease=False)
+    assert rig.play_keys(plan)
+    rig.slide_hand(-1)                                     # a hand on the button ends the run
+    assert not rig.keys_running or rig._keys.done
+    rig.armed = True
+    rig._cmd, rig._stamp = Command(pan=0.3, slide=0.9), time.monotonic()
+    rig.drive(time.monotonic())
+    assert device.sent[-1][0] > 0.2 and device.sent[-1][2] < 0   # the button, not the follow, drives the slider
+
+
 # ---- field of view and the safety zone ---------------------------------------------------
 
 def test_bmpcc_with_a_16mm_lens():
-    lens = optics.Lens(*optics.CAMERAS["Blackmagic Pocket Cinema Camera (original)"], optics.LENSES["Samyang Cine 16mm T2.2"])
+    lens = optics.Lens(*optics.CAMERAS["BMPCC"], optics.LENSES["Samyang 16"])
     assert abs(lens.h_fov - 42.6) < 0.2 and abs(lens.v_fov - 24.7) < 0.2
     assert abs(lens.crop - 3.02) < 0.02 and abs(lens.crop_by_width - 2.88) < 0.01
     assert abs(lens.equivalent - 48.3) < 0.3
@@ -584,6 +619,18 @@ def test_zone_is_a_smaller_rectangle_of_the_same_shape():
     assert 0.6 < z.width < 0.66 and abs(z.width - z.height) < 0.01 and not z.wider
     z43 = optics.zone(lens, optics.phone_h_fov(28.0), 4 / 3)         # a 4:3 phone picture: shorter than tall
     assert abs(z43.width - z.width) < 1e-9 and z43.height < z.height
+
+
+def test_the_camera_and_lens_list_and_the_users_correction():
+    assert set(optics.CAMERAS) == {"BMPCC", "Sony A6300"} and optics.LENSES == {
+        "Samyang 16": 16.0, "Sony 16": 16.0, "Sony 30": 30.0, "Sony 50": 50.0}
+    sony = optics.Lens(*optics.CAMERAS["Sony A6300"], 30.0)
+    assert abs(sony.crop - 1.6) < 0.02 and abs(sony.equivalent - 48.2) < 0.5 and 42.5 < sony.h_fov < 43.5
+    phone = optics.phone_h_fov(28.0)
+    plain = optics.zone(sony, phone, 16 / 9)
+    bigger = optics.zone(sony, phone, 16 / 9, scale=1.2)
+    assert abs(bigger.width / plain.width - 1.2) < 1e-9 and abs(bigger.height / plain.height - 1.2) < 1e-9
+    assert optics.zone(sony, phone, 16 / 9, scale=0) is None
 
 
 def test_zone_grows_with_a_wider_lens_and_warns_when_it_exceeds_the_phone():

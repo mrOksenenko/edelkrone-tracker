@@ -15,23 +15,17 @@ from dataclasses import dataclass
 FULL_FRAME_DIAGONAL = math.hypot(36.0, 24.0)
 
 # Sensor area used for 16:9 video, mm.
+CUSTOM = "Custom"
 CAMERAS = {
-    "Blackmagic Pocket Cinema Camera (original)": (12.48, 7.02),
-    "Blackmagic Pocket Cinema Camera 4K": (18.96, 10.0),
-    "Blackmagic Pocket Cinema Camera 6K": (23.1, 12.99),
-    "Sony a6300 (APS-C, 16:9)": (23.5, 13.2),
-    "Micro Four Thirds (16:9)": (17.3, 9.73),
-    "Full frame (16:9)": (36.0, 20.25),
-    "Other": None,
+    "BMPCC": (12.48, 7.02),               # Blackmagic Pocket Cinema Camera, the original
+    "Sony A6300": (23.5, 13.2),           # APS-C, the 16:9 part of the sensor
 }
-LENSES = {
-    "Samyang Cine 16mm T2.2": 16.0,
-    "Samyang Cine 14mm T3.1": 14.0,
-    "Samyang Cine 24mm T1.5": 24.0,
-    "Samyang Cine 35mm T1.5": 35.0,
-    "Samyang Cine 50mm T1.5": 50.0,
-    "Samyang Cine 85mm T1.5": 85.0,
-    "Other": None,
+CAMERA_CAPTION = {"BMPCC": "BMPCC", "Sony A6300": "Sony", CUSTOM: "Camera"}
+LENSES = {                                # physical focal length, mm
+    "Samyang 16": 16.0,
+    "Sony 16": 16.0,
+    "Sony 30": 30.0,
+    "Sony 50": 50.0,
 }
 
 # Main camera of the phone: focal length in full-frame terms, for a 4:3 picture.
@@ -160,14 +154,15 @@ class Zone:
         return self.width > 1.0 or self.height > 1.0
 
 
-def zone(lens: Lens, phone_h: float, aspect: float, shift_x: float = 0.0, shift_y: float = 0.0) -> Zone | None:
+def zone(lens: Lens, phone_h: float, aspect: float, shift_x: float = 0.0, shift_y: float = 0.0,
+         scale: float = 1.0) -> Zone | None:
     """The shooting camera's part of the phone picture; None when the angles are not known.
 
-    aspect is the phone picture's width / height. The same direction at the same height above
+    aspect is the phone picture's width / height; scale is the user's correction, 1 = as calculated. The same direction at the same height above
     the axis is `tan(angle)` of the picture plane, so the sizes are a ratio of tangents.
     """
-    if not lens.valid or phone_h <= 0 or aspect <= 0:
+    if not lens.valid or phone_h <= 0 or aspect <= 0 or scale <= 0:
         return None
     t_h = tan_half(phone_h)
     t_v = t_h / aspect
-    return Zone(tan_half(lens.h_fov) / t_h, tan_half(lens.v_fov) / t_v, shift_x, shift_y)
+    return Zone(scale * tan_half(lens.h_fov) / t_h, scale * tan_half(lens.v_fov) / t_v, shift_x, shift_y)

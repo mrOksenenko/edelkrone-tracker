@@ -60,6 +60,7 @@ class Rig:
         self._plot = None                # a drawing in progress (engine.draw.Plot)
         self._keys = None                # keypoints being driven (engine.keys.Player)
         self._keys_told = 0.0
+        self._slide_hand = (0, 0.0)      # slider buttons: direction -1/0/+1, when it was last repeated
         self._lit = False                # laser state during a drawing
         self._plot_told = 0.0
         self._last_status = 0.0
@@ -122,6 +123,7 @@ class Rig:
         self.cancel_draw()
         self.disarm()
         self._jog = 0
+        self._slide_hand = (0, 0.0)
         self._hand = (0.0, 0.0)
         self._laser_until = min(self._laser_until, time.monotonic()) if self._laser_until else 0.0
         device = self.device
@@ -148,6 +150,15 @@ class Rig:
             self.disarm()
             self._jog_since = time.monotonic()
         self._jog = direction
+
+    def slide_hand(self, direction: int):
+        """Slider (or boom) buttons in the window. Must be repeated while held: after 0.5 s it counts as zero.
+        Unlike jog() it keeps inside the rail window and uses the speed from the settings."""
+        if direction:
+            self.cancel_keys()
+            self._slide_hand = (direction, time.monotonic())
+        else:
+            self._slide_hand = (0, 0.0)
 
     def slide_to(self, cm: float):
         self.cancel_keys()
@@ -310,8 +321,12 @@ class Rig:
                     axes[name] = value * HAND_SPEED * (-1 if invert else 1)
         elif self._jog and "slide" in self.axes and now - self._jog_since < JOG_MAX_SECONDS:
             axes = {"slide": self._jog * JOG_SPEED}
+        direction, stamp = self._slide_hand
         if player is not None and "slide" in self.axes:      # the keypoints decide the slider, not the follow
             axes["slide"] = player
+        elif direction and "slide" in self.axes and now - stamp < 0.5:      # a button is held
+            sign = -1 if self.s.invert_slide_hand else 1
+            axes["slide"] = self._limit_slide(direction * sign * self.s.slide_hand_speed)
         if self.armed and now - self._traced > 1.0:           # for finding out what went wrong
             self._traced = now
             pose = self._pose()

@@ -40,6 +40,8 @@ class Settings:
     invert_slide: bool = False
     slide_min: float | None = None       # absolute cm; None = +-5 cm around where it was connected
     slide_max: float | None = None
+    slide_hand_speed: float = 0.3        # the slider buttons in the window
+    invert_slide_hand: bool = False      # swaps what they do: for a jib, which way is up
     # slider keypoints
     key_points: list[float] = field(default_factory=list)    # cm, in the order of travel
     key_mode: str = "once"               # "once" | "loop" | "pingpong"
@@ -49,10 +51,12 @@ class Settings:
     key_dwell: float = 0.0               # seconds standing at each point
     # safety zone: the shooting camera inside the phone's picture
     zone_on: bool = True
-    cam_preset: str = "Blackmagic Pocket Cinema Camera (original)"
+    show_thirds: bool = False            # the rule-of-thirds grid on the preview
+    zone_scale: float = 1.0              # the user's correction of the zone's size, 1 = as calculated
+    cam_preset: str = "BMPCC"             # "BMPCC" | "Sony A6300" | "Custom"
     cam_sensor_w: float = 12.48          # mm, the part of the sensor used for video
     cam_sensor_h: float = 7.02
-    lens_preset: str = "Samyang Cine 16mm T2.2"
+    lens_preset: str = "Samyang 16"       # "Samyang 16" | "Sony 16" | "Sony 30" | "Sony 50" | "Custom"
     lens_focal: float = 16.0             # mm
     lens_adapter: float = 1.0            # focal reducer factor, 0.71 for a Speed Booster
     phone_fov: float = 0.0               # degrees across the picture; 0 = from the phone's model

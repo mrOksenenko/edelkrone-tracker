@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import sys
 import threading
 import time
@@ -126,6 +127,7 @@ class Preview(QWidget):
     """The picture with boxes, thirds and the spot the person is kept on."""
     aim = Signal(float, float)       # normalised
     pick = Signal(float, float)      # frame pixels
+    zone_adjusted = Signal(float, float, float)      # shift right %, shift up %, size correction
 
     def __init__(self, settings):
         super().__init__()
@@ -135,6 +137,9 @@ class Preview(QWidget):
         self.armed = False
         self.message = NO_CAMERA
         self.zone = None                 # (shooting camera's Lens, phone's horizontal angle, caption)
+        self.adjust = False              # the zone can be dragged and resized
+        self._drag = None
+        self.setMouseTracking(True)
         self.setMinimumSize(640, 360)
         self.setCursor(Qt.CrossCursor)
 
@@ -165,10 +170,11 @@ class Preview(QWidget):
         k = r.width() / (self.image.width() if self.image else 16)
 
         self._paint_zone(p, r)
-        p.setPen(QPen(QColor(255, 255, 255, 60), 1, Qt.DashLine))
-        for f in (1 / 3, 2 / 3):
-            p.drawLine(QPointF(r.x() + r.width() * f, r.top()), QPointF(r.x() + r.width() * f, r.bottom()))
-            p.drawLine(QPointF(r.left(), r.y() + r.height() * f), QPointF(r.right(), r.y() + r.height() * f))
+        if self.s.show_thirds:
+            p.setPen(QPen(QColor(255, 255, 255, 60), 1, Qt.DashLine))
+            for f in (1 / 3, 2 / 3):
+                p.drawLine(QPointF(r.x() + r.width() * f, r.top()), QPointF(r.x() + r.width() * f, r.bottom()))
+                p.drawLine(QPointF(r.left(), r.y() + r.height() * f), QPointF(r.right(), r.y() + r.height() * f))
 
         chosen = self.view.box if self.view else None
         for b in self.boxes:
@@ -195,26 +201,43 @@ class Preview(QWidget):
             p.setPen(QColor(theme.MUTED_FG))
             p.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self.message)
 
-    def _paint_zone(self, p, r):
-        """The part of the phone's picture that the shooting camera records."""
-        if not (self.image and not self.message and self.zone and self.s.zone_on):
-            return
-        lens, phone_h, caption = self.zone
+    def zone_shown(self):
+        return bool(self.image and not self.message and self.zone and self.s.zone_on)
+
+    def _zone_box(self, r):
+        """(Zone, its rectangle in widget pixels), or None when there is nothing to show."""
+        if not self.zone_shown():
+            return None
+        lens, phone_h, _ = self.zone
         z = optics.zone(lens, phone_h, self.image.width() / self.image.height(),
-                        self.s.zone_shift_x / 100, -self.s.zone_shift_y / 100)
+                        self.s.zone_shift_x / 100, -self.s.zone_shift_y / 100, self.s.zone_scale)
         if z is None:
-            return
+            return None
         w, h = r.width() * z.width, r.height() * z.height
         centre = QPointF(r.center().x() + z.shift_x * r.width(), r.center().y() + z.shift_y * r.height())
-        box = QRectF(centre.x() - w / 2, centre.y() - h / 2, w, h)
+        return z, QRectF(centre.x() - w / 2, centre.y() - h / 2, w, h)
+
+    def _paint_zone(self, p, r):
+        """The part of the phone's picture that the shooting camera records."""
+        got = self._zone_box(r)
+        if got is None:
+            return
+        z, box = got
+        caption = self.zone[2]
         shade = QPainterPath()
         shade.setFillRule(Qt.OddEvenFill)
         shade.addRect(r)
         shade.addRect(box.intersected(r))
         p.fillPath(shade, QColor(0, 0, 0, 110))
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(theme.AMBER), 2))
+        p.setPen(QPen(QColor(theme.AMBER), 3 if self.adjust else 2, Qt.DashLine if self.adjust else Qt.SolidLine))
         p.drawRect(box)
+        if self.adjust:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(theme.AMBER))
+            for corner in self._corners(box):
+                p.drawRect(QRectF(corner.x() - 6, corner.y() - 6, 12, 12))
+            caption += "   ·   drag, pull a corner, scroll"
         text = caption + ("  ·  wider than the phone sees" if z.wider else "")
         shown = box.intersected(r)
         font = p.font()
@@ -229,7 +252,76 @@ class Preview(QWidget):
         p.drawText(tag, Qt.AlignCenter, p.fontMetrics().elidedText(text, Qt.ElideRight, int(tag.width()) - 8))
         p.setBrush(Qt.NoBrush)                      # the boxes after this are outlines
 
+    @staticmethod
+    def _corners(box):
+        return [box.topLeft(), box.topRight(), box.bottomRight(), box.bottomLeft()]
+
+    # ---- adjusting the zone with the mouse ---------------------------------------
+
+    def _adjusted(self, r, centre, width, z, box):
+        """Reports a new centre and width of the zone, as the settings keep it."""
+        base = r.width() * z.width / self.s.zone_scale          # its width at scale 1
+        scale = min(2.0, max(0.5, width / base))
+        self.zone_adjusted.emit((centre.x() - r.center().x()) / r.width() * 100,
+                                -(centre.y() - r.center().y()) / r.height() * 100, scale)
+
+    def _adjust_press(self, pos):
+        r = self._rect()
+        got = self._zone_box(r)
+        if got is None:
+            return
+        z, box = got
+        corners = self._corners(box)
+        for i, c in enumerate(corners):
+            if math.hypot(pos.x() - c.x(), pos.y() - c.y()) <= 16:
+                self._drag = ("size", corners[(i + 2) % 4])
+                return
+        if box.contains(pos):
+            self._drag = ("move", pos - box.center())
+
+    def _adjust_drag(self, pos):
+        r = self._rect()
+        got = self._zone_box(r)
+        if got is None or self._drag is None:
+            return
+        z, box = got
+        kind, hold = self._drag
+        if kind == "move":
+            self._adjusted(r, pos - hold, box.width(), z, box)
+            return
+        width = max(abs(pos.x() - hold.x()), 24.0)
+        height = width * box.height() / box.width()
+        side = lambda a, b: 1 if a >= b else -1
+        centre = QPointF(hold.x() + side(pos.x(), hold.x()) * width / 2, hold.y() + side(pos.y(), hold.y()) * height / 2)
+        self._adjusted(r, centre, width, z, box)
+
+    def wheelEvent(self, event):
+        if not self.adjust:
+            return
+        r = self._rect()
+        got = self._zone_box(r)
+        if got is not None:
+            z, box = got
+            self._adjusted(r, box.center(), box.width() * math.exp(event.angleDelta().y() / 1200.0), z, box)
+
+    def mouseMoveEvent(self, event):
+        if self.adjust and self._drag:
+            self._adjust_drag(event.position())
+        elif self.adjust:
+            got = self._zone_box(self._rect())
+            near = got and any(math.hypot(event.position().x() - c.x(), event.position().y() - c.y()) <= 16
+                               for c in self._corners(got[1]))
+            self.setCursor(Qt.SizeFDiagCursor if near else Qt.SizeAllCursor if got and got[1].contains(event.position())
+                           else Qt.CrossCursor)
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+
     def mousePressEvent(self, event):
+        if self.adjust:
+            if event.button() == Qt.LeftButton:
+                self._adjust_press(event.position())
+            return
         r = self._rect()
         if not r.contains(event.position()):
             return
@@ -239,6 +331,8 @@ class Preview(QWidget):
             self.pick.emit(x * self.image.width(), y * self.image.height())
 
     def mouseDoubleClickEvent(self, event):
+        if self.adjust:
+            return
         r = self._rect()
         if event.button() == Qt.LeftButton and r.contains(event.position()):
             self.aim.emit((event.position().x() - r.x()) / r.width(), (event.position().y() - r.y()) / r.height())
@@ -285,6 +379,7 @@ class Window(QMainWindow):
         self.preview = Preview(settings)
         self.preview.aim.connect(self.set_target)
         self.preview.pick.connect(self.tracker.pick)
+        self.preview.zone_adjusted.connect(self.set_zone_adjustment)
         left.addWidget(self.preview, 1)
 
         self.framing = theme.Segmented([f"{name}  ({i + 1})" for i, (name, _) in enumerate(FRAMING)])
@@ -369,6 +464,25 @@ class Window(QMainWindow):
             switches.addWidget(line)
         row.addLayout(switches)
         panel.body.addLayout(row)
+        self.slide_row = QWidget()                 # only while a slider or a boom is connected
+        line = QHBoxLayout(self.slide_row)
+        line.setContentsMargins(0, 0, 0, 0)
+        line.setSpacing(8)
+        self.slide_title = theme.label("Slider", "muted")
+        self.slide_minus = theme.button("◀  Toward subject")
+        self.slide_plus = theme.button("Away from subject  ▶")
+        self.slide_buttons = {-1: self.slide_minus, 1: self.slide_plus}
+        self.slide_beat = QTimer(self)             # repeats the order while a button is held
+        self.slide_beat.timeout.connect(lambda: self.rig.slide_hand(self.slide_held))
+        self.slide_held = 0
+        for direction, b in self.slide_buttons.items():
+            b.pressed.connect(lambda d=direction: self.hold_slide(d))
+            b.released.connect(lambda: self.hold_slide(0))
+        line.addWidget(self.slide_title)
+        line.addWidget(self.slide_minus, 1)
+        line.addWidget(self.slide_plus, 1)
+        panel.body.addWidget(self.slide_row)
+        self.slide_row.setVisible(False)
         return panel
 
     # ---- tabs --------------------------------------------------------------
@@ -509,6 +623,8 @@ class Window(QMainWindow):
         rail.row(theme.button("Mark near end", on_click=lambda: self.rig.mark_end("toward")),
                  theme.button("Mark far end", on_click=lambda: self.rig.mark_end("away")))
         rail.add(theme.button("Move to the middle", on_click=self.slide_middle))
+        rail.add(self.slider("Speed of the buttons under the picture", "slide_hand_speed", 0.05, 1.0, 0.05))
+        rail.add(self.check("Swap the two buttons (for a jib: which way is up)", "invert_slide_hand"))
         self.keys_card = KeysCard(self)
         self.slider_page = self._page(self.keys_card, follow, rail)
         return self.slider_page
@@ -599,9 +715,16 @@ class Window(QMainWindow):
         info = self.camera_info or self.camera_box.currentData() or {}
         image = self.preview.image
         lens, phone_h = self.safety_tab.refresh(info.get("model"), image.width() / image.height() if image else 16 / 9)
-        self.preview.zone = (lens, phone_h, f"Camera · {lens.focal:g} mm · {lens.h_fov:.1f}° × {lens.v_fov:.1f}°") \
-            if lens.valid and phone_h > 0 else None
+        self.preview.zone = (lens, phone_h, self.safety_tab.caption()) if lens.valid and phone_h > 0 else None
+        if self.preview.adjust and not self.preview.zone_shown():
+            self.safety_tab.set_adjusting(False)
         self.preview.update()
+
+    def set_zone_adjustment(self, shift_x, shift_y, scale):
+        """From the mouse on the picture (or Reset): the sliders hold the numbers."""
+        for key, value in (("zone_shift_x", shift_x), ("zone_shift_y", shift_y), ("zone_scale", scale)):
+            slider, low, step = self.sliders[key]
+            slider.setValue(round((min(slider.maximum() * step + low, max(low, value)) - low) / step))
 
     def refresh_cameras(self):
         """Fills the list with what macOS sees. Opens nothing: a phone is only woken by Connect camera."""
@@ -672,6 +795,8 @@ class Window(QMainWindow):
             self.camera = None
         self.tracker.reset()
         self.camera_info = None
+        if hasattr(self, "safety_tab"):
+            self.safety_tab.set_adjusting(False)
         self.preview.image, self.preview.boxes, self.preview.view = None, [], None
         self.preview.message = message
         self.preview.update()
@@ -703,7 +828,22 @@ class Window(QMainWindow):
             self.tracker.reset_distance()
             self.rig.arm()
 
+    def hold_slide(self, direction):
+        """A slider button went down (-1, +1) or up (0). Drives while held, within the rail range."""
+        self.slide_held = direction
+        if direction:
+            self.rig.slide_hand(direction)
+            self.slide_beat.start(100)
+        else:
+            self.slide_beat.stop()
+            self.rig.slide_hand(0)
+
+    def is_crane(self, info):
+        text = " ".join([info["name"], *info["modules"]]).lower()
+        return "jib" in text
+
     def stop_all(self):
+        self.hold_slide(0)
         for stick in (self.pan_stick, self.tilt_stick):
             stick.release()
         self.rig.stop()
@@ -724,6 +864,9 @@ class Window(QMainWindow):
     def laser(self):
         if self.confirm("The laser will be on for 10 seconds. Is it pointed away from people and mirrors?"):
             self.rig.laser()
+
+    def warn(self, text):
+        QMessageBox.warning(self, "edelkrone Tracker", text)
 
     def confirm(self, text):
         return QMessageBox.question(self, "edelkrone Tracker", text) == QMessageBox.Yes
@@ -792,6 +935,7 @@ class Window(QMainWindow):
                 self.rail_label.setText(f"Position: {data['slide']:.1f} cm{edges}")
         elif kind == "limits":
             self.say(f"Slider limits: {data[0]} … {data[1]} cm")
+            self.keys_card.refresh_list()
         elif kind == "focus":
             self.focus_value.setValue(data)
             self.say(f"Focus: {data:.0f} %")
@@ -846,6 +990,12 @@ class Window(QMainWindow):
         self.pan_stick.setEnabled("pan" in axes)
         self.tilt_stick.setEnabled("tilt" in axes)
         self.slider_page.setEnabled("slide" in axes)
+        crane = bool(info and self.is_crane(info))
+        self.slide_row.setVisible("slide" in axes)
+        self.slide_title.setText("Boom" if crane else "Slider")
+        self.slide_minus.setText("▼  Down" if crane else "◀  Toward subject")
+        self.slide_plus.setText("▲  Up" if crane else "Away from subject  ▶")
+
         self.focus_group.setEnabled(bool(info and info["focus"]))
         self.laser_group.setEnabled(bool(info and info["laser"]))
         self.draw_tab.set_device(info)

@@ -4,6 +4,8 @@ from __future__ import annotations
 from PySide6.QtCore import QLocale, Qt
 from PySide6.QtWidgets import QDoubleSpinBox, QHBoxLayout, QListWidget, QListWidgetItem, QVBoxLayout, QWidget
 
+import logging
+
 import theme
 from engine import keys
 
@@ -58,7 +60,7 @@ class KeysCard(theme.Card):
                              "middle ones without stopping; it always stops at the ends and when the direction "
                              "turns round, abruptly at speed.", "muted", wrap=True))
 
-        self.play_button = theme.button("Play", "primary", self.play)
+        self.play_button = theme.button("▶  Play", "primary", self.play_or_stop)
         self.stop_button = theme.button("Stop  (Space)", "destructive", window.stop_all)
         self.row(self.play_button, self.stop_button)
         self.status = self.add(theme.label("", "muted", wrap=True))
@@ -70,11 +72,22 @@ class KeysCard(theme.Card):
         self.list.blockSignals(True)
         self.list.clear()
         for i, cm in enumerate(self.s.key_points, 1):
-            self.list.addItem(QListWidgetItem(f"{i}      {cm:+.1f} cm"))
+            self.list.addItem(QListWidgetItem(self._line(i, cm)))
         if self.s.key_points:
             self.list.setCurrentRow(min(select if select is not None else 0, len(self.s.key_points) - 1))
         self.list.blockSignals(False)
         self._selected(self.list.currentRow())
+
+    def _outside(self, cm):
+        window = self.rig.slide_window()
+        return window is not None and not window[0] <= cm <= window[1]
+
+    def _line(self, number, cm):
+        return f"{number}      {cm:+.1f} cm" + ("      ⚠ outside the rail range" if self._outside(cm) else "")
+
+    def refresh_list(self):
+        if not self.running:
+            self._fill(max(self.list.currentRow(), 0))
 
     def _selected(self, row):
         self.value.blockSignals(True)
@@ -87,7 +100,7 @@ class KeysCard(theme.Card):
         row = self.list.currentRow()
         if 0 <= row < len(self.s.key_points) and not self.running:
             self.s.key_points[row] = round(cm, 1)
-            self.list.item(row).setText(f"{row + 1}      {cm:+.1f} cm")
+            self.list.item(row).setText(self._line(row + 1, cm))
 
     def add_here(self):
         if self.here is None:
@@ -127,12 +140,33 @@ class KeysCard(theme.Card):
         s = self.s
         return keys.Plan(list(s.key_points), s.key_mode, s.key_speed, s.key_ease, s.key_slow_cm, s.key_dwell)
 
+    def play_or_stop(self):
+        if self.running:
+            self.w.stop_all()
+        else:
+            self.play()
+
+    def refuse(self, why):
+        logging.info("keys refused: %s", why)
+        self.status.setText(why)
+        self.w.warn(why)
+
     def play(self):
+        window = self.rig.slide_window()
+        outside = [i for i, p in enumerate(self.s.key_points) if self._outside(p)]
+        if outside and window is not None:
+            names = ", ".join(str(i + 1) for i in outside)
+            if not self.w.confirm(f"Point {names} lie outside the rail range ({window[0]:.1f} … {window[1]:.1f} cm: "
+                                  f"the marked ends less a 2 cm margin).\n\nMove them to the nearest position "
+                                  f"inside the range?"):
+                return
+            for i in outside:
+                self.s.key_points[i] = round(min(max(self.s.key_points[i], window[0]), window[1]), 1)
+            self._fill(outside[0])
         plan = self.plan()
-        why = keys.problem(plan, self.rig.slide_window())
+        why = keys.problem(plan, window)
         if why:
-            self.w.say(why)
-            self.status.setText(why)
+            self.refuse(why)
             return
         text = keys.describe(plan, self.here)
         if self.rig.armed:
@@ -141,10 +175,13 @@ class KeysCard(theme.Card):
         if not self.w.confirm(text):
             return
         self.w.setFocus()                           # so that Space stops
+        logging.info("keys play: %s", plan)
         if self.rig.play_keys(plan):
             self.running = True
             self.status.setText("Starting… Space or Stop ends it.")
             self._enable()
+        else:
+            self.status.setText("It did not start: see the message at the bottom of the window.")
 
     def on_position(self, cm):
         self.here = cm
@@ -161,6 +198,7 @@ class KeysCard(theme.Card):
 
     def on_done(self, data):
         self.running = False
+        logging.info("keys done: %s", data)
         if data["ok"]:
             self.status.setText("Finished: the slider stopped at the last point.")
         elif data["error"]:
@@ -173,7 +211,11 @@ class KeysCard(theme.Card):
         idle = not self.running
         n, row = len(self.s.key_points), self.list.currentRow()
         need = 2 if self.s.key_mode != "once" else 1
-        self.play_button.setEnabled(idle and n >= need)
+        self.play_button.setEnabled(not idle or n >= need)
+        self.play_button.setText("●  Playing: press to stop" if not idle else "▶  Play")
+        self.play_button.setProperty("variant", "active" if not idle else "primary")
+        self.play_button.style().unpolish(self.play_button)
+        self.play_button.style().polish(self.play_button)
         self.add_button.setEnabled(idle)
         for b in (self.delete_button, self.go_button):
             b.setEnabled(idle and 0 <= row < n)

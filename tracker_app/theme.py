@@ -70,6 +70,8 @@ def stylesheet() -> str:
     QPushButton[variant="primary"]:disabled {{ background: #52525b; border-color: #52525b; }}
     QPushButton[variant="destructive"] {{ background: {RED}; color: {FG}; border-color: {RED}; font-weight: 600; }}
     QPushButton[variant="destructive"]:hover {{ background: {RED_HOVER}; }}
+    QPushButton[variant="active"] {{ background: {GREEN}; color: #052e16; border-color: {GREEN}; font-weight: 700; }}
+    QPushButton[variant="active"]:hover {{ background: #4ade80; }}
     QPushButton[variant="segment"] {{ background: transparent; color: {MUTED_FG}; border: 1px solid transparent;
                                       border-radius: 7px; padding: 6px 3px; }}
     QPushButton[variant="segment"]:hover {{ color: {FG}; }}
