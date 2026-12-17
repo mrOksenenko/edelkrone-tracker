@@ -29,6 +29,14 @@ tracking keeps running during the run, so the carriage travels and the head hold
 stops at the ends and where the direction turns round, and stops if the carriage is blocked or the
 position is lost. Only the slide axis is driven: a JibONE boom counts, the JibPLUS arm axes do not.
 
+## Following an object
+
+Under *What to follow* (main page) choose **Object**, then drag a box round the thing in the picture (a ball,
+a bag, a product, a car). The app keeps to what is inside the box with Apple's Vision tracker, which needs no
+model and knows no names; when it loses the thing it says "nobody" and the box has to be drawn again. The head
+holds the middle of the box, and the slider and the focus ring use the box's height as the size, like a person's.
+A focus map made with a person does not fit an object: mark the points again with the object in the picture.
+
 ## Safety zone
 
 The **Safety** tab draws the part of the phone's picture that the real camera records, as a rectangle
@@ -108,6 +116,10 @@ steered by what the person *looks like*. On the **Focus** tab:
    stored (the distance in metres is optional, shown only); the more points, the more exactly the ring lands
    (the card says rough, good or precise). *Recalibrate this lens* (Lens card) deletes the ends and the points
    and starts with a new sweep.
+   The triangle on the bar under the wheel can be pulled too: press or drag on the bar and the ring runs to that
+   place (a hollow triangle shows where it is going). The motor takes no speed from the SDK, so the app sets it
+   by sending intermediate targets: *Speed of the ring when the marker on the bar is moved* (5 to 100 % of the ring
+   per second, 30 by default). The bar stays inside the calibrated ends unless the wheel is let go past them.
 4. *Focus follows the person*: switch it on. Targets are
    smoothed, limited to 40 % of the ring per second, and changes below the dead band are not sent. A person
    cut off by the frame, or nobody in the picture, leaves the ring where it is. It works while tracking is on

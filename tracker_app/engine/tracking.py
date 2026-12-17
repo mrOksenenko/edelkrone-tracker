@@ -286,7 +286,7 @@ class Tracker:
         self._make_room(shaped[0], dt)
 
         slide, size_err = self._slide(w, h, armed)
-        whole = h if s.mode == "person" else w
+        whole = h if s.mode in ("person", "object") else w
         self.size_frac = self.size / whole if self.size else None
         self.size_ok = self.size_frac is not None and not (s.mode == "person" and (y + bh > 0.97 * h or y < 0.01 * h))
         return Command(self.out[0], self.out[1], slide, 0), View(self.box, point, "tracking", size_err, (ex, ey))
@@ -302,7 +302,7 @@ class Tracker:
     def _slide(self, w, h, armed):
         s = self.s
         x, y, bw, bh = self.box
-        dim = bh if s.mode == "person" else bw      # body height does not change when turning round
+        dim = bh if s.mode in ("person", "object") else bw      # body height does not change when turning round
         self.size = dim if self.size is None else 0.6 * self.size + 0.4 * dim
         if not armed or not s.slide_follow:
             return 0.0, 0.0

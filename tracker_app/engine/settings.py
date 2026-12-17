@@ -55,6 +55,7 @@ class Settings:
     focus_smooth: float = 1.0            # s: smoothing of the target ring position
     focus_deadband: float = 0.5          # percent: smaller changes are not sent
     focus_lead: float = 0.7              # s: the ring is aimed this far ahead, along the trend of the person's size
+    focus_drag_rate: float = 30.0        # percent of the ring per second when the marker on the bar is dragged
     focus_max_rate: float = 40.0         # percent per second the target may move at most
     head_model: bool = True              # allow for what the head was already told and has not done yet
     head_dps: float = 13.0               # deg/s the head turns at full command (measured on the HeadPLUS)

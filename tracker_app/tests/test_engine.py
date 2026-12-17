@@ -1500,6 +1500,66 @@ def test_one_mark_and_the_infinity_stop_do_not_draw_a_steep_line():
         assert focus.percent_for(s, "size", size) == 57.8, "the ring stays at the one mark everywhere"
 
 
+def test_the_marker_on_the_bar_runs_the_ring_at_the_set_speed_and_stops_there():
+    rig, device = rig_with(Settings(focus_drag_rate=30.0))
+    sent = []
+    session = NS(commands=NS(numeric_focus_move_percent=lambda p: ("focus", p)), send=lambda c: sent.append(c))
+    device.focus = NS(_session=session, percent=lambda: 50.0)
+    rig._focus_ok, rig._focus_last = True, 50.0
+    rig.emit = lambda kind, data=None: None
+    rig.focus_drag(80.0)
+    now = time.monotonic()
+    for i in range(8):                                                  # 0.15 s apart: 4.5 % a step at 30 %/s
+        rig._focus_sent_t = 0.0
+        rig._focus_step(now + i * 0.15)
+        rig._focus_join()
+    steps = [b[1] - a[1] for a, b in zip([("focus", 50.0)] + sent, sent)]
+    assert steps and all(abs(d - 4.5) < 1e-6 for d in steps[:5]), steps
+    assert sent[-1][1] == 80.0 and rig._focus_drag is None, "it arrives and lets go"
+    count = len(sent)
+    rig._focus_sent_t = 0.0
+    rig._focus_step(now + 5)
+    assert len(sent) == count
+
+
+def test_the_object_tracker_keeps_to_a_patch_that_moves_and_gives_up_when_it_is_gone():
+    import cv2
+    import numpy as np
+    from engine import vision
+    rng = np.random.default_rng(3)
+    ground = rng.integers(60, 120, (720, 1280, 3), dtype=np.uint8)
+    ground = cv2.GaussianBlur(ground, (0, 0), 6)
+    patch = rng.integers(0, 255, (120, 90, 3), dtype=np.uint8)
+
+    def frame(x, y, with_patch=True):
+        img = ground.copy()
+        if with_patch:
+            img[y:y + 120, x:x + 90] = patch
+        return img
+    tracker = vision.ObjectTracker()
+    assert tracker(frame(300, 200)) == []                               # nothing shown yet
+    tracker.start((1280, 720), (300, 200, 90, 120))
+    x = 300
+    for i in range(10):
+        x += 12
+        boxes = tracker(frame(x, 200))
+    assert len(boxes) == 1
+    bx, by, bw, bh = boxes[0]
+    assert abs((bx + bw / 2) - (x + 45)) < 25 and abs((by + bh / 2) - 260) < 25, boxes
+    assert 0.6 < bh / 120 < 1.6
+    for _ in range(3):
+        boxes = tracker(frame(0, 0, with_patch=False))
+    assert boxes == [] and tracker.obs is None, "a lost object has to be shown again"
+
+
+def test_the_ring_map_goes_on_steeply_beyond_the_far_mark():
+    s = Settings(focus_marks=[{"percent": 57.751, "size": 0.158}, {"percent": 51.918, "size": 0.249},
+                              {"percent": 61.516, "size": 0.134}], focus_macro_pct=0.0, focus_inf_pct=100.0)
+    assert abs(focus.percent_for(s, "size", 0.134) - 61.516) < 1e-6
+    assert focus.percent_for(s, "size", 0.12) > 63.5 and focus.percent_for(s, "size", 0.08) > 69.0
+    assert focus.percent_for(s, "size", 0.01) <= 100.0
+
+
 if __name__ == "__main__":
     failed = 0
     for name, test in list(globals().items()):

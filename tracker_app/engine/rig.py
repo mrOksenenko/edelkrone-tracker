@@ -80,6 +80,7 @@ class Rig:
         self._focus_want = None          # (percent, time) asked for by the follower
         self._focus_hand = (0, 0.0)      # direction of a held button, when
         self._focus_dial = None          # (percent, when) asked for by the wheel in the window
+        self._focus_drag = None          # percent the marker on the bar was dragged to; the ring runs there at its own speed
         self._focus_last = None          # last percent sent
         self._focus_sent_t = 0.0
         self._focus_read_t = 0.0
@@ -159,6 +160,7 @@ class Rig:
         self._hand = (0.0, 0.0)
         self._focus_hand = (0, 0.0)
         self._focus_dial = None
+        self._focus_drag = None
         self._focus_want = None
         self._laser_until = min(self._laser_until, time.monotonic()) if self._laser_until else 0.0
         device = self.device
@@ -228,6 +230,11 @@ class Rig:
     def focus_dial(self, percent: float):
         """The focus wheel in the window: the ring goes to this place. Repeat while the wheel is held."""
         self._focus_dial = (max(0.0, min(100.0, percent)), time.monotonic())
+
+    def focus_drag(self, percent: float):
+        """The marker on the bar in the window: the ring runs to this place at no more than `focus_drag_rate`
+        percent per second. Said once, it is kept until the ring is there or something else takes over."""
+        self._focus_drag = max(0.0, min(100.0, percent))
 
     def focus_read(self, name: str):
         """Read the ring position now and report it as ("focus_read", (name, percent))."""
@@ -730,7 +737,7 @@ class Rig:
         at once, and so does one after another lens is put on. This is what the button is for, so
         the sweep is started again here, by the SDK's own routine for it (the one `setup()` uses)."""
         self._need()
-        self._focus_want, self._focus_hand, self._focus_dial = None, (0, 0.0), None
+        self._focus_want, self._focus_hand, self._focus_dial, self._focus_drag = None, (0, 0.0), None, None
         self._focus_ok = False                       # the loop leaves the motor alone while it sweeps
         self._focus_join()
         module = self.device.focus
@@ -753,7 +760,7 @@ class Rig:
 
     def _focus_to(self, percent):
         self._need()
-        self._focus_want, self._focus_hand = None, (0, 0.0)
+        self._focus_want, self._focus_hand, self._focus_drag = None, (0, 0.0), None
         self._focus_pct = self._focus_last = self.device.focus.move_to_percent(percent)
         self.emit("focus", self._focus_pct)
 
@@ -785,17 +792,28 @@ class Rig:
         target = None
         direction, stamp = self._focus_hand
         dial = self._focus_dial is not None and now - self._focus_dial[1] < 0.5
+        dragging = False
         if dial:
+            self._focus_drag = None
             target = self._focus_dial[0]
+        elif self._focus_drag is not None:
+            base = self._focus_last if self._focus_last is not None else self._focus_pct
+            goal = self._focus_drag
+            if base is None or abs(goal - base) < 0.05:
+                self._focus_drag = None                      # arrived
+            else:
+                step = max(self.s.focus_drag_rate, 1.0) * FOCUS_DIAL_PERIOD
+                target = base + max(-step, min(step, goal - base))
+                dragging = True
         elif direction and now - stamp < 0.5:
             base = self._focus_last if self._focus_last is not None else self._focus_pct
             if base is not None:
                 target = max(0.0, min(100.0, base + direction * FOCUS_HAND_RATE * FOCUS_PERIOD))
         elif self._focus_want is not None and now - self._focus_want[1] < 0.5:
             target = self._focus_want[0]
-        if target is not None and now - self._focus_sent_t >= (FOCUS_DIAL_PERIOD if dial else FOCUS_PERIOD):
+        if target is not None and now - self._focus_sent_t >= (FOCUS_DIAL_PERIOD if dial or dragging else FOCUS_PERIOD):
             gap = FOCUS_BIG if self._focus_last is None else abs(target - self._focus_last)
-            if dial:
+            if dial or dragging:
                 go = gap >= 0.05                             # the wheel is for the finest adjustment, nothing is held back
             elif direction and now - stamp < 0.5:
                 go = gap >= 0.3                              # a button held by hand is not held back
@@ -809,9 +827,11 @@ class Rig:
                 if self._focus_send(target):
                     self._focus_last = target
                     self._focus_sent_t = now
+                    if dragging:
+                        self.emit("focus_pos", target)       # the marker follows the ring as it is sent
         if self.armed or (self._focus_want is not None and now - self._focus_want[1] < 2.0):
             return                          # while the head is being driven it gets the link to itself
-        if now - self._focus_read_t >= FOCUS_READ:
+        if now - self._focus_read_t >= FOCUS_READ and self._focus_drag is None:
             self._focus_read_t = now
             began = time.monotonic()
             self._focus_pct = self.device.focus.percent()

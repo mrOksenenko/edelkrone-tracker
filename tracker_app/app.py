@@ -63,6 +63,7 @@ class CameraThread(threading.Thread):
         self.running = True
         self.live = False           # a still placeholder is not a picture from the camera
         self.started = time.time()
+        self.chosen = None          # a box (x, y, w, h in picture pixels) drawn round an object to follow
         self.pending = False        # a frame is waiting for the window: do not queue more
 
     def run(self):
@@ -160,12 +161,16 @@ class CameraThread(threading.Thread):
             mode = self.s.mode
             if mode not in detectors:
                 try:
-                    detectors[mode] = vision.PersonDetector() if mode == "person" else vision.FaceDetector()
+                    detectors[mode] = (vision.PersonDetector() if mode == "person" else
+                                       vision.ObjectTracker() if mode == "object" else vision.FaceDetector())
                 except Exception as e:
                     self.fail(f"The detector failed to start: {e}")
                     break
-            boxes = detectors[mode](image)
             h, w = image.shape[:2]
+            chosen, self.chosen = self.chosen, None
+            if chosen is not None and mode == "object":
+                detectors[mode].start((w, h), chosen)
+            boxes = detectors[mode](image)
             command, view = self.tracker.update(boxes, w, h, now, self.rig.armed, fresh=now - changed < 0.5)
             self.rig.set_command(command)
             self._focus(now, view)
@@ -187,6 +192,7 @@ class Preview(QWidget):
     """The picture with boxes, thirds and the spot the person is kept on."""
     aim = Signal(float, float)       # normalised
     pick = Signal(float, float)      # frame pixels
+    select = Signal(float, float, float, float)      # a box drawn round an object: x, y, w, h in frame pixels
     zone_adjusted = Signal(float, float, float)      # shift right %, shift up %, size correction
 
     def __init__(self, settings):
@@ -200,6 +206,8 @@ class Preview(QWidget):
         self.frame = (0.0, 0.0, 1.0, 1.0)    # area that "position in frame" refers to: x, y, w, h of the picture
         self.adjust = False              # the zone can be dragged and resized
         self._drag = None
+        self.drawing = False             # object mode: a box can be drawn round the thing to follow
+        self._band = None                # (start, now) of the box being drawn, widget pixels
         self.setMouseTracking(True)
         self.setMinimumSize(640, 360)
         self.setCursor(Qt.CrossCursor)
@@ -259,6 +267,15 @@ class Preview(QWidget):
             p.drawLine(c + QPointF(8, 0), c + QPointF(26, 0))
             p.drawLine(c + QPointF(0, -26), c + QPointF(0, -8))
             p.drawLine(c + QPointF(0, 8), c + QPointF(0, 26))
+
+        if self._band is not None:
+            p.setBrush(QColor(52, 211, 153, 40))
+            p.setPen(QPen(QColor(theme.GREEN), 2, Qt.DashLine))
+            p.drawRect(QRectF(*self._band[0], 0, 0).united(QRectF(*self._band[1], 0, 0)))
+        elif self.drawing and self.image and not self.message and not (self.view and self.view.box):
+            p.setPen(QColor(theme.AMBER))
+            p.drawText(QRectF(0, 12, self.width(), 24), Qt.AlignHCenter,
+                       "Drag a box round the thing to follow")
 
         if self.message:
             p.setPen(QColor(theme.MUTED_FG))
@@ -388,10 +405,36 @@ class Preview(QWidget):
         r = self._rect()
         if not r.contains(event.position()):
             return
+        if self.drawing and event.button() == Qt.LeftButton and self.image:
+            p = event.position()
+            self._band = ((p.x(), p.y()), (p.x(), p.y()))
+            return
         x = (event.position().x() - r.x()) / r.width()
         y = (event.position().y() - r.y()) / r.height()
         if event.button() == Qt.RightButton and self.image:
             self.pick.emit(x * self.image.width(), y * self.image.height())
+
+    def mouseMoveEvent(self, event):
+        if self._band is not None:
+            r = self._rect()
+            p = event.position()
+            self._band = (self._band[0], (min(max(p.x(), r.left()), r.right()), min(max(p.y(), r.top()), r.bottom())))
+            self.update()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._band is None:
+            return
+        (x0, y0), (x1, y1) = self._band
+        self._band = None
+        self.update()
+        r = self._rect()
+        k = self.image.width() / r.width()
+        left, top = (min(x0, x1) - r.x()) * k, (min(y0, y1) - r.y()) * k
+        w, h = abs(x1 - x0) * k, abs(y1 - y0) * k
+        if w > 12 and h > 12:                         # a click is no box
+            self.select.emit(left, top, w, h)
 
     def mouseDoubleClickEvent(self, event):
         if self.adjust:
@@ -447,6 +490,7 @@ class Window(QMainWindow):
         self.preview = Preview(settings)
         self.preview.aim.connect(self.set_target)
         self.preview.pick.connect(self.tracker.pick)
+        self.preview.select.connect(self.select_object)
         self.preview.zone_adjusted.connect(self.set_zone_adjustment)
         left.addWidget(self.preview, 1)
 
@@ -626,7 +670,9 @@ class Window(QMainWindow):
         self.mode_box = QComboBox()
         self.mode_box.addItem("Whole person (farther, from any side)", "person")
         self.mode_box.addItem("Face", "face")
+        self.mode_box.addItem("Object (draw a box round it in the picture)", "object")
         self.mode_box.setCurrentIndex(self.mode_box.findData(self.s.mode))
+        self.preview.drawing = self.s.mode == "object"
         self.mode_box.currentIndexChanged.connect(self.change_mode)
         what.add(self.mode_box)
         what.add(theme.label("Point on the body to hold", "muted"))
@@ -796,6 +842,7 @@ class Window(QMainWindow):
         centred.addStretch(1)
         self.focus_ring.add(holder)
         self.ring_map = self.focus_ring.add(theme.RingMap())
+        self.ring_map.dragged.connect(self.drag_ring)
         self.focus_status = self.focus_ring.add(theme.label("Ring position: not known yet.", "muted", wrap=True))
         self.wheel_row = self.focus_ring.add(self.check("The wheel may go past the calibrated ends", "focus_free_wheel"))
         self.wheel_row.toggled.connect(lambda _: self.refresh_focus())
@@ -808,6 +855,8 @@ class Window(QMainWindow):
         self.focus_dist.setButtonSymbols(QDoubleSpinBox.NoButtons)
         self.focus_ring.add(self.focus_dist)
         self.focus_ring.add(theme.button("The subject is in focus now", "primary", self.mark_focus))
+        self.focus_ring.add(self.slider("Speed of the ring when the marker on the bar is moved, % per second",
+                                        "focus_drag_rate", 5.0, 100.0, 1.0))
 
         calibration = theme.Card("Calibration of this lens", "Done once per lens, then it is remembered. The ends tell "
                                                              "the motor which way to turn; every point where the "
@@ -921,6 +970,13 @@ class Window(QMainWindow):
         self.preview.update()
 
     # ---- focus ---------------------------------------------------------------
+
+    def drag_ring(self, percent):
+        if not self.rig.focus_ready:
+            self.say("Learn the ring first.")
+            self.ring_map.goal = None
+            return
+        self.rig.focus_drag(percent)
 
     def dial_beat(self):
         """While the wheel is held the order is repeated, so that the ring keeps to where the wheel is."""
@@ -1060,6 +1116,8 @@ class Window(QMainWindow):
         if ends and not s.focus_free_wheel:
             low, high = sorted((s.focus_macro_pct, s.focus_inf_pct))
         self.focus_dial.set_range(low, high)
+        self.ring_map.set_limits(low, high)
+        self.ring_map.setEnabled(ready)
         self.focus_dial.setEnabled(ready)
         if self.focus_pct is not None:
             self.focus_dial.set_value(self.focus_pct)
@@ -1134,7 +1192,18 @@ class Window(QMainWindow):
     def change_mode(self, _):
         self.stop_all()
         self.s.mode = self.mode_box.currentData()
+        self.preview.drawing = self.s.mode == "object"
+        self.preview.setCursor(Qt.CrossCursor)
         self.tracker.reset()
+
+    def select_object(self, x, y, w, h):
+        if self.camera is None:
+            return
+        self.stop_all()
+        self.tracker.reset()
+        self.camera.chosen = (x, y, w, h)
+        logging.info("object chosen: %.0f,%.0f %.0fx%.0f", x, y, w, h)
+        self.say("Following the thing you drew a box round. Press Start tracking.")
 
     def update_zone(self):
         """Recomputes the safety zone: the shooting camera's lens against the phone's view."""

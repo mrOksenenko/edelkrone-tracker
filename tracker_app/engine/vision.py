@@ -67,6 +67,55 @@ class FaceDetector:
         return [tuple(float(v) / k for v in r) for r in found]
 
 
+class ObjectTracker:
+    """Follows anything the person drew a box round, with Apple's Vision tracker: no model, no names, it only
+    keeps to the patch it was shown. Gives one box per frame, or none once it has lost the thing."""
+
+    LOST_BELOW = 0.3
+
+    def __init__(self):
+        import Vision
+
+        self.V = Vision
+        self.handler = Vision.VNSequenceRequestHandler.alloc().init()
+        self.obs = None
+
+    def start(self, frame_size, box):
+        """box: x, y, w, h in picture pixels; frame_size: (w, h)."""
+        from Foundation import NSMakeRect
+
+        w, h = frame_size
+        x, y, bw, bh = box
+        rect = NSMakeRect(x / w, 1 - (y + bh) / h, bw / w, bh / h)
+        self.obs = self.V.VNDetectedObjectObservation.observationWithBoundingBox_(rect)
+        self.handler = self.V.VNSequenceRequestHandler.alloc().init()
+
+    def clear(self):
+        self.obs = None
+
+    def __call__(self, frame):
+        if self.obs is None:
+            return []
+        import objc
+        from Foundation import NSData
+
+        h, w = frame.shape[:2]
+        small = cv2.resize(frame, (960, round(h * 960 / w)))
+        with objc.autorelease_pool():
+            raw = cv2.imencode(".jpg", small)[1].tobytes()
+            data = NSData.dataWithBytes_length_(raw, len(raw))
+            request = self.V.VNTrackObjectRequest.alloc().initWithDetectedObjectObservation_(self.obs)
+            request.setTrackingLevel_(self.V.VNRequestTrackingLevelAccurate)
+            ok, _ = self.handler.performRequests_onImageData_error_([request], data, None)
+            found = (request.results() or []) if ok else []
+            if not found or found[0].confidence() < self.LOST_BELOW:
+                self.obs = None                       # lost: it has to be shown again
+                return []
+            self.obs = found[0]
+            r = self.obs.boundingBox()
+            return [(r.origin.x * w, (1 - r.origin.y - r.size.height) * h, r.size.width * w, r.size.height * h)]
+
+
 class PersonDetector:
     """Apple's Vision framework: whole people, from any side, no model download."""
 

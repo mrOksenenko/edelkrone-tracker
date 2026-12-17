@@ -130,11 +130,13 @@ def percent_for(settings, source: str, x: float) -> float | None:
     if x <= pts[0][0]:
         (x0, y0), (x1, y1) = pts[0], pts[1]
     elif x >= pts[-1][0]:
-        if len(pts) > 2:                  # beyond the last mark: the trend of them all, not the last two
-            (x0, y0), (x1, y1) = pts[0], pts[-1]
-        else:
-            (x0, y0), (x1, y1) = pts[-2], pts[-1]
-        y = pts[-1][1] + (y1 - y0) / (x1 - x0) * (x - pts[-1][0])
+        # beyond the last mark: the steeper of the trend of all the marks and of the last two. A ring turns
+        # faster and faster towards infinity (the marks of the Samyang 16 show a slope 2.4 times that of the
+        # near ones), so a line through all of them runs short there and the subject goes soft.
+        slopes = [(pts[-1][1] - pts[-2][1]) / (pts[-1][0] - pts[-2][0])]
+        if len(pts) > 2:
+            slopes.append((pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0]))
+        y = pts[-1][1] + max(slopes, key=abs) * (x - pts[-1][0])
         lo, hi = limits(settings)
         return max(lo, min(hi, y))
     else:

@@ -473,14 +473,44 @@ class RingMap(QWidget):
     """The ring of the lens as a bar from 0 to 100 %: where macro and infinity are, the points where the
     subject was sharp, and where the ring is now. It shows at once what a press of a button has changed."""
 
+    dragged = Signal(float)          # the marker was pulled to this percent
+
     def __init__(self):
         super().__init__()
         self.macro = self.inf = self.now = None
         self.points = []
+        self.goal = None             # where the marker was pulled to, until the ring is there
+        self.low, self.high = 0.0, 100.0
         self.setMinimumHeight(64)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Press or drag on the bar: the ring runs to that place at the speed set under "
+                        "\"Focus follows the person\".")
+
+    def set_limits(self, low, high):
+        self.low, self.high = low, high
+
+    def _percent(self, x):
+        value = (x - 16) / max(1.0, self.width() - 32) * 100.0
+        return max(self.low, min(self.high, value))
+
+    def _pull(self, event):
+        if self.isEnabled():
+            self.goal = self._percent(event.position().x())
+            self.dragged.emit(self.goal)
+            self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._pull(event)
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.LeftButton:
+            self._pull(event)
 
     def set_data(self, macro, inf, points, now):
         self.macro, self.inf, self.points, self.now = macro, inf, list(points), now
+        if self.goal is not None and now is not None and abs(self.goal - now) < 0.5:
+            self.goal = None
         self.update()
 
     def _x(self, percent):
@@ -515,4 +545,9 @@ class RingMap(QWidget):
             x = self._x(self.now)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(FG))
+            p.drawPolygon([QPointF(x - 6, 2), QPointF(x + 6, 2), QPointF(x, 14)])
+        if self.goal is not None:                                            # where the ring is going
+            x = self._x(self.goal)
+            p.setPen(QPen(QColor(FG), 1.5))
+            p.setBrush(Qt.NoBrush)
             p.drawPolygon([QPointF(x - 6, 2), QPointF(x + 6, 2), QPointF(x, 14)])
