@@ -12,6 +12,7 @@ Safety built in:
 from __future__ import annotations
 
 import logging
+import math
 import queue
 import threading
 import time
@@ -34,7 +35,10 @@ FOCUS_SLOW = 0.08           # s: a focus call that takes longer than this is wri
 FOCUS_QUIET = 0.3           # s the head must have been nearly still before the follower moves the ring:
 FOCUS_STILL = 0.15          #   a focus move slows the head down for about half a second (seen in the recordings)
 FOCUS_FORCE = 3.0           # s after which a big enough gap is closed even while the head moves
-NUM_STEP = {"pan": 0.08, "tilt": 0.08, "slide": 0.03}   # degrees / cm: a target that moved less is not sent again
+NUM_STEP = {"pan": 0.02, "tilt": 0.02, "slide": 0.01}   # degrees / cm: a target that moved less is not sent again
+NUM_PERIOD = 0.2            # s: every axis gets its target at this steady pace (a write takes the link for ~90 ms)
+NUM_AHEAD = 0.25            # s: the sent target is this far ahead on the target's own speed, so the head does
+                            # not run out of road before the next one arrives and slow down for it
 NUM_KEEPALIVE = 1.0         # s: a target is repeated at least this often while following
 FOCUS_BIG = 3.0             # percent: what counts as a big gap
 RAIL_MARGIN = 2.0
@@ -85,6 +89,7 @@ class Rig:
         self._num = None                 # the numeric targets ahead of the head: {"pan": deg, "tilt": deg, "slide": cm}
         self._num_t = 0.0
         self._num_sent = {}              # axis -> (value, time) last sent
+        self._num_v = {}                 # axis -> speed of the target, deg/s or cm/s
         self._polling = False            # the position is being read on a timer (numeric follow has no stick replies)
         self._busy_t = 0.0               # when the head last had a stick command above FOCUS_STILL
         self._focus_bad = 0              # writes that failed since the last look
@@ -439,7 +444,12 @@ class Rig:
         The tracker's speed for each axis moves a target ahead of the head (at that speed, never further than
         `num_lead_*` ahead of where the head really is) and the target is sent to the firmware, which plans
         the way to it itself. The focus motor is driven the same way, so the two do not take the head out of
-        the stick mode and stop it. A target that has not moved is not sent again."""
+        the stick mode and stop it.
+
+        Smoothness: the speed of the target eases toward the tracker's (`num_smooth`), each axis is sent at a
+        steady pace instead of whenever it happened to have moved, and what is sent is a little ahead of the
+        target on its own speed, so the firmware's planner never finds the road ending between two orders
+        and brakes for it."""
         device = self.device
         session = getattr(device, "_session", None) or device.focus._session
         pose = device.status.pose
@@ -452,7 +462,7 @@ class Rig:
                 device.poll_position(every=0.15)
         if self._num is None:
             self._num = {k: getattr(pose, f) for k, f in fields.items() if getattr(pose, f, None) is not None}
-            self._num_t, self._num_sent = now, {}
+            self._num_t, self._num_sent, self._num_v = now, {}, {k: 0.0 for k in self._num}
         dt = min(max(now - self._num_t, 0.0), 0.3)
         self._num_t = now
         window = self.slide_window()
@@ -464,12 +474,22 @@ class Rig:
                 rate, lead = value * self.s.slide_cm_s, self.s.num_lead_cm
             else:
                 rate, lead = value * self.s.head_dps, self.s.num_lead_deg
-            target = max(here - lead, min(here + lead, self._num[axis] + rate * dt))
+            tau = self.s.num_smooth                         # the speed of the target eases toward what is asked
+            speed = self._num_v.get(axis, 0.0)
+            speed += (rate - speed) * (1.0 - math.exp(-dt / tau) if tau > 0.01 else 1.0)
+            self._num_v[axis] = speed
+            target = max(here - lead, min(here + lead, self._num[axis] + speed * dt))
             if axis == "slide" and window is not None:
                 target = max(window[0], min(window[1], target))
             self._num[axis] = target
             last = self._num_sent.get(axis)
-            if last is None or abs(target - last[0]) >= NUM_STEP[axis] or now - last[1] >= NUM_KEEPALIVE:
+            if last is not None and now - last[1] < NUM_PERIOD:
+                continue
+            sent = max(here - lead, min(here + lead, target + speed * NUM_AHEAD))
+            if axis == "slide" and window is not None:
+                sent = max(window[0], min(window[1], sent))
+            if last is None or abs(sent - last[0]) >= NUM_STEP[axis] or now - last[1] >= NUM_KEEPALIVE:
+                target = sent
                 command = {"pan": session.commands.numeric_pan_move, "tilt": session.commands.numeric_tilt_move,
                            "slide": session.commands.numeric_slide_move}[axis](target)
                 session.send(command)
@@ -704,9 +724,29 @@ class Rig:
         self.device.move.to(slide_cm=cm)
 
     def _focus_setup(self):
+        """Learns the ends of the lens ring: the motor sweeps it from one end to the other (10 to 25 s).
+
+        The SDK's `setup()` only does that once after the unit is switched on: a second call returns
+        at once, and so does one after another lens is put on. This is what the button is for, so
+        the sweep is started again here, by the SDK's own routine for it (the one `setup()` uses)."""
         self._need()
         self._focus_want, self._focus_hand, self._focus_dial = None, (0, 0.0), None
-        self.device.focus.setup(timeout=120.0)
+        self._focus_ok = False                       # the loop leaves the motor alone while it sweeps
+        self._focus_join()
+        module = self.device.focus
+        logging.info("focus: learning the ring, the motor sweeps the lens end to end")
+        self.emit("focus_sweep", True)
+        began = time.monotonic()
+        try:
+            module.setup(timeout=120.0)             # the motor reference, and the first sweep after switching on
+            sweep = getattr(module, "_discover_limits", None)
+            if sweep is not None and time.monotonic() - began < 3.0:
+                logging.info("focus: the unit already knew the ends, sweeping again")
+                sweep(timeout=45.0)
+                module.setup(timeout=120.0)         # takes the new ends into use
+        finally:
+            self.emit("focus_sweep", False)
+        logging.info("focus: the ring is learned (%.0f s)", time.monotonic() - began)
         self._focus_ok = True
         self._focus_pct = self._focus_last = self.device.focus.percent()
         self.emit("focus", self._focus_pct)

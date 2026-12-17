@@ -726,6 +726,8 @@ class Window(QMainWindow):
         for text, key, lo, hi, step, tip in (
             ("Delay of the head, s", "num_delay", 0.0, 1.2, 0.05, "From a target to the head moving."),
             ("Time to catch up, s", "num_lag", 0.05, 1.5, 0.05, "How softly the head gets on to a moving target."),
+            ("Smooth the target's speed, s", "num_smooth", 0.0, 1.0, 0.05, "Higher: steadier, with fewer surges, "
+                                                                          "but the head answers later."),
             ("Target may run ahead, degrees", "num_lead_deg", 2.0, 20.0, 1.0, "The most the target is ahead of the "
                                                                               "head. Lower is safer, higher keeps up "
                                                                               "with a runner."),
@@ -775,6 +777,7 @@ class Window(QMainWindow):
         lens.row(theme.button("Add a lens", on_click=lambda: self.safety_tab.add_lens()),
                  theme.button("Delete the lens", on_click=lambda: self.safety_tab.delete_lens()))
         self.lens_state = lens.add(theme.label("", "muted", wrap=True))
+        lens.add(theme.button("Recalibrate this lens (start over)", on_click=self.recalibrate))
 
         self.focus_ring = theme.Card("Focus ring", "Press the wheel and turn it with the pointer: the further round "
                                                    "you go, the more the ring turns. Hold Shift for the finest "
@@ -792,6 +795,7 @@ class Window(QMainWindow):
         centred.addWidget(self.focus_dial)
         centred.addStretch(1)
         self.focus_ring.add(holder)
+        self.ring_map = self.focus_ring.add(theme.RingMap())
         self.focus_status = self.focus_ring.add(theme.label("Ring position: not known yet.", "muted", wrap=True))
         self.wheel_row = self.focus_ring.add(self.check("The wheel may go past the calibrated ends", "focus_free_wheel"))
         self.wheel_row.toggled.connect(lambda _: self.refresh_focus())
@@ -805,20 +809,24 @@ class Window(QMainWindow):
         self.focus_ring.add(self.focus_dist)
         self.focus_ring.add(theme.button("The subject is in focus now", "primary", self.mark_focus))
 
-        calibration = theme.Card("Calibration of this lens", "The ends tell the motor which way to turn; every "
-                                                             "point where the subject is sharp makes it more exact. "
-                                                             "Put a person at some distance, turn the wheel until "
-                                                             "they are sharp and press the button above. Then "
-                                                             "step back and do it again, 2 or 3 times more.")
+        calibration = theme.Card("Calibration of this lens", "Done once per lens, then it is remembered. The ends tell "
+                                                             "the motor which way to turn; every point where the "
+                                                             "subject is sharp makes it more exact.")
         self.cal_state = calibration.add(theme.label("", "title", wrap=True))
+        calibration.add(theme.label("1. The motor turns the ring against both stops, so it knows the whole "
+                                    "travel.", "muted", wrap=True))
         calibration.add(theme.button("Learn the ring (the motor sweeps end to end)", on_click=self.focus_setup))
+        calibration.add(theme.label("2. Put the ring at the closest focus (turn the wheel) and press the first "
+                                    "button, or at infinity and press the second. The other end is then the "
+                                    "opposite stop; you see it on the bar above.", "muted", wrap=True))
         self.macro_button = theme.button("This is macro", on_click=lambda: self.focus_end("macro"))
         self.inf_button = theme.button("This is infinity", on_click=lambda: self.focus_end("inf"))
-        calibration.add(theme.label("Turn the wheel to the closest focus and press the first button, then to "
-                                    "infinity and press the second.", "muted", wrap=True))
         calibration.row(self.macro_button, self.inf_button)
-        self.ends_label = calibration.add(theme.label("", "muted", wrap=True))
-        calibration.add(theme.label("Points where the subject is sharp", "muted"))
+        self.ends_label = calibration.add(theme.label("", "title", wrap=True))
+        calibration.add(theme.label("3. Put a person at some distance, turn the wheel until they are sharp and "
+                                    "press \"The subject is in focus now\" (under the wheel). Step back and do it "
+                                    "again, 3 or 4 times at different distances: the more points, the more exactly "
+                                    "the ring lands.", "muted", wrap=True))
         self.mark_list = QListWidget()
         self.mark_list.setFixedHeight(120)
         self.mark_list.setFocusPolicy(Qt.NoFocus)
@@ -955,6 +963,7 @@ class Window(QMainWindow):
                                     "its focus. Connect the camera and let it see the person (the whole body, not "
                                     "cut off by the frame).")
             return
+        logging.info("focus calibration: point pressed (size %s, ring ready: %s)", size, self.rig.focus_ready)
         if not self.rig.focus_ready:
             self.say("Learn the lens first.")
             return
@@ -962,22 +971,39 @@ class Window(QMainWindow):
         self.rig.focus_read("mark")
 
     def focus_end(self, which):
+        logging.info("focus calibration: %s pressed (ring ready: %s)", which, self.rig.focus_ready)
         if not self.rig.focus_ready:
             self.say("Learn the lens first.")
             return
         self.rig.focus_read(which)
 
     def on_focus_read(self, name, percent):
+        logging.info("focus calibration: %s read at %.1f %% (lens %s)", name, percent, self.s.lens_name)
         if name == "mark":
             size, lens, dist = getattr(self, "pending_look", (None, None, None))
             self.s.focus_marks = [*self.s.focus_marks, focus.Mark(percent, size or 0.0, lens, dist).to_dict()]
             self.say(f"Marked: ring at {percent:.0f} %.")
-        elif name == "macro":
-            self.s.focus_macro_pct = percent
-        elif name == "inf":
-            self.s.focus_inf_pct = percent
+        elif name in ("macro", "inf"):
+            macro, inf = lenslib.set_end(self.s, name, percent)
+            self.say(f"{'Macro' if name == 'macro' else 'Infinity'} is at {percent:.0f} %; "
+                     f"the other end is {inf if name == 'macro' else macro:.0f} %.")
         self.s.save()
         self.refresh_focus()
+
+    def recalibrate(self):
+        """Starts the lens's calibration over: forgets its ends and points and has the motor sweep the ring."""
+        have = lenslib.summary(lenslib.current_lens(self.s))
+        if not self.rig.device:
+            self.say("Connect the head with the focus motor first.")
+            return
+        if self.confirm(f"Start the calibration of {self.s.lens_name} over? Its ends and points ({have}) are "
+                        f"deleted and the motor sweeps the ring from end to end (10–25 seconds). Keep hands off "
+                        f"the ring."):
+            logging.info("focus calibration: recalibrate %s", self.s.lens_name)
+            lenslib.clear_calibration(self.s)
+            self.s.save()
+            self.refresh_focus()
+            self.rig.focus_setup()
 
     def forget_calibration(self):
         have = lenslib.summary(lenslib.current_lens(self.s))
@@ -1002,7 +1028,7 @@ class Window(QMainWindow):
         s = self.s
         lenslib.store_calibration(s)                  # the lens in use shows what is in the working copy
         fmt = lambda v: "not marked" if v is None else f"{v:.0f} %"
-        self.ends_label.setText(f"Macro: {fmt(s.focus_macro_pct)}   ·   infinity: {fmt(s.focus_inf_pct)}")
+        self.ends_label.setText(f"Macro: {fmt(s.focus_macro_pct)}   ·   Infinity: {fmt(s.focus_inf_pct)}")
         self.mark_list.clear()
         marks = focus.marks_of(s)
         for m in marks:
@@ -1013,10 +1039,15 @@ class Window(QMainWindow):
                 text += f"  ·  {m.distance:g} m"
             self.mark_list.addItem(text)
         ends = s.focus_macro_pct is not None and s.focus_inf_pct is not None
+        self.ring_map.set_data(s.focus_macro_pct, s.focus_inf_pct, [m.percent for m in marks], self.focus_pct)
+        self.macro_button.setText("This is macro" + (f"   ✓ {s.focus_macro_pct:.0f} %" if s.focus_macro_pct is not None else ""))
+        self.inf_button.setText("This is infinity" + (f"   ✓ {s.focus_inf_pct:.0f} %" if s.focus_inf_pct is not None else ""))
         if not ends and not marks:
             state = "Not calibrated yet."
         else:
-            quality = ("rough: add points where the subject is sharp" if len(marks) < 2 else
+            quality = ("the ring stays at that point: add points at other distances so that it follows"
+                       if len(marks) == 1 else "no points yet" if not marks else
+                       "rough: add points where the subject is sharp" if len(marks) < 3 else
                        "good" if len(marks) < 4 else "precise")
             state = f"{'Ends marked' if ends else 'Ends not marked'}, {len(marks)} point{'s' if len(marks) != 1 else ''}: {quality}."
         self.cal_state.setText(f"{s.lens_name}: {state}")
@@ -1266,7 +1297,9 @@ class Window(QMainWindow):
             self.rig.slide_to(middle)
 
     def focus_setup(self):
-        if self.confirm("The motor will sweep the lens from end to end (10–25 seconds). Start?"):
+        logging.info("focus calibration: learn the ring pressed")
+        if self.confirm("The motor will sweep the lens from end to end (10–25 seconds), even if the unit already "
+                        "knows a lens. Keep hands off the ring. Start?"):
             self.rig.focus_setup()
 
     def laser(self):
@@ -1359,6 +1392,11 @@ class Window(QMainWindow):
             self.focus_status.setText(f"Ring position: {data:.0f} %")
             self.refresh_focus()
             self.say(f"Focus: {data:.0f} %")
+        elif kind == "focus_sweep":
+            self.focus_status.setText("Learning the ring: the motor is sweeping the lens end to end…" if data
+                                      else "Ring position: reading…")
+            self.say("The motor is sweeping the lens (10–25 seconds). Do not touch the ring." if data
+                     else "The ring is learned.")
         elif kind == "focus_pos":
             self.focus_pct = data
             self.focus_status.setText(f"Ring position: {data:.0f} %")

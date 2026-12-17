@@ -186,6 +186,23 @@ def delete_lens(s, name: str) -> bool:
     return True
 
 
+def set_end(s, which: str, reading: float) -> tuple[float, float]:
+    """Marks one end of the ring (`which` is "macro" or "inf") where the ring is now.
+
+    The motor sweeps the ring against both stops, so a ring has two ends and when one is macro the other is
+    infinity: the other end is set to the stop on the far side. Marked afterwards at its own stop, it takes
+    the place the ring really read there (the first one is kept, it is already on its own side)."""
+    other = "inf" if which == "macro" else "macro"
+    have = s.focus_macro_pct if other == "macro" else s.focus_inf_pct
+    if have is None or (have < 50.0) == (reading < 50.0):
+        have = 0.0 if reading >= 50.0 else 100.0
+    if which == "macro":
+        s.focus_macro_pct, s.focus_inf_pct = reading, have
+    else:
+        s.focus_inf_pct, s.focus_macro_pct = reading, have
+    return s.focus_macro_pct, s.focus_inf_pct
+
+
 def clear_calibration(s) -> None:
     """Forgets the calibration of the chosen lens: the ends and every subject marked."""
     s.focus_marks, s.focus_macro_pct, s.focus_inf_pct = [], None, None

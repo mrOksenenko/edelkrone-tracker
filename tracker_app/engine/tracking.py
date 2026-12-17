@@ -158,7 +158,7 @@ class Tracker:
     def _dl(self):
         """The delay and the lag of the head: of the stick, or of the numeric targets."""
         s = self.s
-        return (s.num_delay, s.num_lag) if s.numeric_follow else (s.head_delay, s.head_lag)
+        return (s.num_delay, s.num_lag + s.num_smooth) if s.numeric_follow else (s.head_delay, s.head_lag)
 
     def _committed(self, now):
         """What the head has been told and the picture does not show yet.

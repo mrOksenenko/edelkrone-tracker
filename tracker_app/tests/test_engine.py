@@ -890,12 +890,14 @@ def test_the_slider_can_be_left_out_of_tracking():
 
 def test_focus_map_from_marks():
     s = Settings(focus_marks=[{"percent": 70.0, "size": 0.5}], focus_inf_pct=20.0, focus_macro_pct=85.0)
-    assert focus.problem(s, "size") is None                           # infinity and one subject are enough
+    assert focus.problem(s, "size") is None                           # one subject is enough to start with
     assert abs(focus.percent_for(s, "size", 0.5) - 70.0) < 1e-9
-    assert abs(focus.percent_for(s, "size", 0.25) - 45.0) < 1e-9      # half the size: half way to infinity
-    assert focus.percent_for(s, "size", 0.01) < 22.0
-    assert focus.percent_for(s, "size", 5.0) == 85.0                  # never past the macro end
-    assert focus.percent_for(Settings(focus_marks=[{"percent": 70.0, "size": 0.5}]), "size", 0.4) is None
+    assert focus.percent_for(s, "size", 0.25) == 70.0, "one mark: the ring stays, the stop at infinity is no mark"
+    assert focus.percent_for(s, "size", 0.01) == 70.0 and focus.percent_for(s, "size", 5.0) == 70.0
+    high = Settings(focus_marks=[{"percent": 90.0, "size": 0.5}], focus_inf_pct=20.0, focus_macro_pct=85.0)
+    assert focus.percent_for(high, "size", 0.5) == 85.0               # never past the macro end
+    assert focus.problem(Settings(), "size") is not None and focus.percent_for(Settings(), "size", 0.4) is None
+    assert focus.percent_for(Settings(focus_marks=[{"percent": 70.0, "size": 0.5}]), "size", 0.4) == 70.0
     two = Settings(focus_marks=[{"percent": 30.0, "size": 0.2}, {"percent": 60.0, "size": 0.5}])
     assert focus.problem(two, "size") is None and abs(focus.percent_for(two, "size", 0.35) - 45.0) < 1e-9
     clash = Settings(focus_marks=[{"percent": 30.0, "size": 0.2}, {"percent": 60.0, "size": 0.5},
@@ -1114,7 +1116,7 @@ def test_numeric_follow_moves_a_target_ahead_of_the_head_and_never_too_far():
     device = NumericDevice()
     rig.attach(device)
     rig.arm()
-    for i in range(10):                                             # full command to the right for a second
+    for i in range(30):                                             # full command to the right for three seconds
         rig._cmd, rig._stamp = Command(1.0, 0.0, 0.0, 0), 100.0 + i * 0.1
         rig.drive(100.0 + i * 0.1)
     pans = [v for a, v in device.numeric if a == "pan"]
@@ -1122,7 +1124,7 @@ def test_numeric_follow_moves_a_target_ahead_of_the_head_and_never_too_far():
     assert pans and abs(pans[-1] - (-90.0 + 6.0)) < 1e-6            # capped at the lead
     assert all(b >= a for a, b in zip(pans, pans[1:]))
     tilts = [v for a, v in device.numeric if a == "tilt"]
-    assert len(tilts) <= 2                                          # an axis that does not move is not repeated
+    assert len(tilts) <= 4 and set(tilts) == {0.0}                  # an axis that does not move is only kept alive
     rig.disarm()
     rig.drive(110.0)                                                # the stick path (stop) takes over again
     assert device.stops == 1 and rig._num is None and device.polls[-1] == 0.25
@@ -1377,6 +1379,125 @@ def test_a_silly_phone_angle_in_the_settings_is_dropped():
         assert Settings.load(path).phone_fov == 0.0
         path.write_text(json.dumps({"phone_fov": 68.0}))
         assert Settings.load(path).phone_fov == 68.0
+
+
+def test_numeric_follow_eases_the_target_and_sends_at_a_steady_pace():
+    s = Settings(numeric_follow=True, head_dps=10.0, num_lead_deg=8.0, num_smooth=0.3)
+    rig = Rig(s, sdk=object())
+    device = NumericDevice()
+    stamps = []
+    mk = lambda axis: (lambda v: (axis, v))
+    device._session.send = lambda c: (device.numeric.append(c), stamps.append(time_now[0]))
+    rig.attach(device)
+    rig.arm()
+    time_now = [0.0]
+    for i in range(60):                                             # 6 s: a walker starts at full stick, stops after 3 s
+        now = 100.0 + i * 0.1
+        time_now[0] = now
+        rig._cmd, rig._stamp = Command(1.0 if i < 30 else 0.0, 0.0, 0.0, 0), now
+        rig.drive(now)
+        device.pose.pan_deg = (device.numeric[-1][1] if device.numeric else -90.0) - 3.0 if device.numeric else -90.0
+    pan_at = [(t, c[1]) for t, c in zip(stamps, device.numeric) if c[0] == "pan"]
+    gaps = [b[0] - a[0] for a, b in zip(pan_at, pan_at[1:])]
+    assert gaps and min(gaps) >= 0.19, "no axis is written to more often than the steady pace"
+    first_steps = [b[1] - a[1] for a, b in zip(pan_at[1:6], pan_at[2:7])]
+    assert first_steps == sorted(first_steps), "the target speeds up gradually, it does not jump to full speed"
+    s.num_smooth = 0.0
+    rig2 = Rig(s, sdk=object())
+    device2 = NumericDevice()
+    rig2.attach(device2)
+    rig2.arm()
+    rig2._cmd, rig2._stamp = Command(1.0, 0.0, 0.0, 0), 200.0
+    rig2.drive(200.0)
+    rig2._cmd, rig2._stamp = Command(1.0, 0.0, 0.0, 0), 200.1
+    rig2.drive(200.1)
+    jump = [v for a, v in device2.numeric if a == "pan"][-1] - -90.0
+    assert jump > 1.0, "with no easing the target runs at once"
+
+
+def test_learn_the_ring_sweeps_again_even_when_the_unit_already_knows_the_ends():
+    rig = Rig(Settings(), sdk=object())
+    device = NumericDevice()
+    calls = []
+    device.focus = NS(setup=lambda timeout: calls.append("setup"), _discover_limits=lambda timeout: calls.append("sweep"),
+                      percent=lambda: 42.0)
+    rig.attach(device)
+    events = []
+    rig.emit = lambda kind, data=None: events.append((kind, data))
+    rig._focus_ok = True
+    rig._focus_setup()
+    assert calls == ["setup", "sweep", "setup"], "the quick setup() is followed by a real sweep"
+    assert ("focus_sweep", True) in events and ("focus_sweep", False) in events and ("focus", 42.0) in events
+    assert rig._focus_ok
+
+
+def test_learn_the_ring_does_not_sweep_twice_when_the_first_setup_already_did():
+    import engine.rig as rig_module
+    rig = Rig(Settings(), sdk=object())
+    device = NumericDevice()
+    calls = []
+    clock = [0.0]
+
+    def slow_setup(timeout):                     # a first sweep after switching on: it took 15 s
+        calls.append("setup")
+        clock[0] += 15.0
+    device.focus = NS(setup=slow_setup, _discover_limits=lambda timeout: calls.append("sweep"), percent=lambda: 10.0)
+    rig.attach(device)
+    rig.emit = lambda kind, data=None: None
+    real = rig_module.time.monotonic
+    rig_module.time.monotonic = lambda: real() + clock[0]
+    try:
+        rig._focus_setup()
+    finally:
+        rig_module.time.monotonic = real
+    assert calls == ["setup"]
+
+
+def test_marking_one_end_of_the_ring_sets_the_other_to_the_opposite_stop():
+    from engine import lenslib
+    s = Settings()
+    lenslib.ensure(s)
+    assert lenslib.set_end(s, "macro", 1.5) == (1.5, 100.0), "macro at the low stop: infinity is the high one"
+    assert lenslib.set_end(s, "inf", 98.2) == (1.5, 98.2), "infinity marked where it really is keeps the first end"
+    s2 = Settings()
+    lenslib.ensure(s2)
+    assert lenslib.set_end(s2, "inf", 0.8) == (100.0, 0.8), "infinity at the low stop: macro is the high one"
+    assert lenslib.set_end(s2, "macro", 99.0) == (99.0, 0.8)
+    assert lenslib.set_end(s2, "macro", 2.0) == (2.0, 100.0), "macro moved to the other side: infinity follows"
+
+
+def test_the_focus_tab_shows_the_ends_and_recalibrating_starts_over():
+    from types import SimpleNamespace as N
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    import theme, app as app_module
+    from engine import lenslib
+    qt = QApplication.instance() or QApplication([])
+    theme.apply(qt)
+    QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
+    s = Settings()
+    lenslib.ensure(s)
+    s.focus_marks = [{"percent": 40.0, "size": 0.2, "lens": None, "distance": None}]
+    w = app_module.Window(s)
+    w.rig._focus_ok = True
+    w.rig.device = N(move=N(stop=lambda: None), info=None)
+    started = []
+    w.rig.focus_setup = lambda: started.append(True)
+    w.on_focus_read("macro", 1.0)
+    assert (s.focus_macro_pct, s.focus_inf_pct) == (1.0, 100.0)
+    assert "✓ 1 %" in w.macro_button.text() and "✓ 100 %" in w.inf_button.text()
+    assert (w.ring_map.macro, w.ring_map.inf) == (1.0, 100.0) and w.ring_map.points == [40.0]
+    assert w.focus_dial.low == 1.0 and w.focus_dial.high == 100.0
+    w.recalibrate()
+    assert started == [True] and s.focus_macro_pct is None and s.focus_marks == []
+    assert w.ring_map.macro is None and w.macro_button.text() == "This is macro"
+    w.rig.device = None
+
+
+def test_one_mark_and_the_infinity_stop_do_not_draw_a_steep_line():
+    s = Settings(focus_marks=[{"percent": 57.8, "size": 0.158}], focus_macro_pct=0.0, focus_inf_pct=100.0)
+    assert focus.curve(s, "size") == [(0.158, 57.8)]
+    for size in (0.08, 0.2, 0.28):
+        assert focus.percent_for(s, "size", size) == 57.8, "the ring stays at the one mark everywhere"
 
 
 if __name__ == "__main__":

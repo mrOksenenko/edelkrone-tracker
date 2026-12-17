@@ -63,6 +63,7 @@ class Settings:
     numeric_follow: bool = False         # drive the head and the slider with absolute targets, not with the stick
     num_delay: float = 0.35              # s from a target to the head moving (numeric follow)
     num_lag: float = 0.4                 # s the head takes to get on to a moving target (numeric follow)
+    num_smooth: float = 0.25             # s: the target's speed eases toward the tracker's, so the head does not surge
     num_lead_deg: float = 8.0            # degrees: how far ahead of the head the target may run
     num_lead_cm: float = 3.0             # cm: the same for the slider
     slide_cm_s: float = 4.0              # cm per second the slider is assumed to travel at a full command

@@ -467,3 +467,52 @@ class Dial(QWidget):
         p.drawPolygon([QPointF(w / 2 - 6, 1), QPointF(w / 2 + 6, 1), QPointF(w / 2, 11)])
         p.setPen(QColor(FG))
         p.drawText(QRectF(0, h / 2 - 14, w, 28), Qt.AlignCenter, f"{self.value:.1f} %")
+
+
+class RingMap(QWidget):
+    """The ring of the lens as a bar from 0 to 100 %: where macro and infinity are, the points where the
+    subject was sharp, and where the ring is now. It shows at once what a press of a button has changed."""
+
+    def __init__(self):
+        super().__init__()
+        self.macro = self.inf = self.now = None
+        self.points = []
+        self.setMinimumHeight(64)
+
+    def set_data(self, macro, inf, points, now):
+        self.macro, self.inf, self.points, self.now = macro, inf, list(points), now
+        self.update()
+
+    def _x(self, percent):
+        return 16 + (self.width() - 32) * max(0.0, min(100.0, percent)) / 100.0
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        y = 30
+        track = QRectF(16, y - 4, self.width() - 32, 8)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(ACCENT))
+        p.drawRoundedRect(track, 4, 4)
+        if self.macro is not None and self.inf is not None:                  # the part the lens can be focused in
+            left, right = sorted((self._x(self.macro), self._x(self.inf)))
+            p.setBrush(QColor("#52525b"))
+            p.drawRoundedRect(QRectF(left, y - 4, right - left, 8), 4, 4)
+        for percent in self.points:                                          # where the subject was sharp
+            p.setBrush(QColor(GREEN))
+            p.drawEllipse(QPointF(self._x(percent), y), 4.5, 4.5)
+        for percent, text, colour in ((self.macro, "macro", AMBER), (self.inf, "∞ infinity", BLUE)):
+            if percent is None:
+                continue
+            x = self._x(percent)
+            p.setPen(QPen(QColor(colour), 3, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(x, y - 12), QPointF(x, y + 12))
+            p.setPen(QColor(colour))
+            width = 70
+            left = min(max(0.0, x - width / 2), self.width() - width)
+            p.drawText(QRectF(left, y + 14, width, 16), Qt.AlignCenter, text)
+        if self.now is not None:                                             # the ring now
+            x = self._x(self.now)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(FG))
+            p.drawPolygon([QPointF(x - 6, 2), QPointF(x + 6, 2), QPointF(x, 14)])

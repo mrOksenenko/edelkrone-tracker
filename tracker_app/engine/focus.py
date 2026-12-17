@@ -6,8 +6,9 @@ Two things serve as that look:
 
   size  the height of the person in the picture, as a fraction of it. A person twice as far away looks half
         as tall, and a lens focuses about linearly in one over the distance, so ring position is close to a
-        straight line in the size. Infinity is the size 0, which is why marking the infinity end of the ring
-        is a mark by itself: with it, one "in focus" mark is enough.
+        straight line in the size near the marks. The ends of the ring are only limits: how the ring turns
+        between a mark and the stop at infinity is not known (a lens does not turn as a straight line in one
+        over the distance), so the map is made of the marks alone. With one mark the ring stays there.
   lens  where the iPhone's own autofocus has put its lens (0 near .. 1 far), if the phone reports it.
 """
 from __future__ import annotations
@@ -86,11 +87,9 @@ def _pooled(pts, sign):
 def curve(settings, source: str) -> list[tuple[float, float]]:
     """(look, percent) pairs along which the ring is moved, sorted by look, monotone.
 
-    The infinity end only counts as a mark while there are fewer than two real ones: a lens does not
-    always turn as a straight line in one over the distance, and the end stop need not be at infinity."""
+    Only the marks make it. The end stops are not marks: a line drawn from one mark to the stop at infinity
+    (look 0) was far steeper than the marks of the same lens show, and put the ring 10 to 20 % off."""
     pts = raw_curve(settings, source)
-    if source == "size" and settings.focus_inf_pct is not None and len(pts) < 2:
-        pts = sorted({**dict(pts), 0.0: settings.focus_inf_pct}.items())
     if len(pts) < 2:
         return pts
     return _pooled(pts, _trend(pts))
@@ -99,15 +98,15 @@ def curve(settings, source: str) -> list[tuple[float, float]]:
 def problem(settings, source: str) -> str | None:
     """Why the marks cannot be used yet, or None."""
     pts = curve(settings, source)
+    if source == "size" and len(pts) == 1:
+        return None                                      # one mark: the ring stays at it (see percent_for)
     if len(pts) < 2:
         if source == "size":
-            return "Mark the infinity end of the ring and one subject in focus, or two subjects in focus."
+            return "Mark one subject in focus (\"The subject is in focus now\"), or better 3 or 4 at different distances."
         return "Mark two subjects in focus at different distances."
-    if len(pts) == 1 or abs(pts[-1][1] - pts[0][1]) < 0.5:
+    if abs(pts[-1][1] - pts[0][1]) < 0.5:
         return "All the marks have the same ring position."
     raw = raw_curve(settings, source)
-    if source == "size" and settings.focus_inf_pct is not None and len(raw) < 2:
-        raw = sorted({**dict(raw), 0.0: settings.focus_inf_pct}.items())
     pooled = dict(pts)
     trend = [y for x, y in sorted(pooled.items())]
     worst = 0.0
@@ -125,6 +124,9 @@ def percent_for(settings, source: str, x: float) -> float | None:
     if problem(settings, source):
         return None
     pts = curve(settings, source)
+    if len(pts) == 1:                                    # one mark: no way to tell how the ring should turn
+        lo, hi = limits(settings)
+        return max(lo, min(hi, pts[0][1]))
     if x <= pts[0][0]:
         (x0, y0), (x1, y1) = pts[0], pts[1]
     elif x >= pts[-1][0]:

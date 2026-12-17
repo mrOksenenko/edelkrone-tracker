@@ -96,14 +96,18 @@ steered by what the person *looks like*. On the **Focus** tab:
    five times finer). By default the wheel stops at the macro and
    infinity of the lens; *The wheel may go past the calibrated ends* lets it go over the whole travel of
    the motor. *The subject is in focus now* sits right below it.
-3. *Calibration of this lens*: *Learn the ring* (the motor runs to both ends of the ring, percent 0 to 100
-   of the travel; needed after the unit is switched on and after another lens is put on). Then *This is macro* and
-   *This is infinity*: the ends tell the motor which way to turn, the ring is never sent past them, and
-   infinity counts as a mark (a person at infinity has the size 0). Then the points: with a person in the
+3. *Calibration of this lens*: done once per lens. (1) *Learn the ring*: the motor turns the ring against both
+   stops (10 to 25 s, percent 0 to 100 of the travel); it sweeps again every time you press it, also when the unit
+   already knows a lens. (2) Put the ring at the closest focus and press *This is macro*, or at infinity and press
+   *This is infinity*: the other end is then the opposite stop, and the bar under the wheel shows both ends at
+   once. Marking the second end where it really is replaces the guess. The ring is never sent past the ends;
+   they are limits only, not marks: a line from one mark to the stop at infinity was far steeper than the marks of
+   the same lens show. (3) The points: with a person in the
    picture (the whole body), turn the wheel until they are sharp and press *The subject is in focus now*;
-   step back and do it again, two or three more times. The ring position and the person's size are
-   stored; the distance in metres is optional (shown only). The more points, the more exact the ring
-   lands (the Calibration card says rough, good or precise).
+   step back and do it again, 3 or 4 times at different distances. The ring position and the person's size are
+   stored (the distance in metres is optional, shown only); the more points, the more exactly the ring lands
+   (the card says rough, good or precise). *Recalibrate this lens* (Lens card) deletes the ends and the points
+   and starts with a new sweep.
 4. *Focus follows the person*: switch it on. Targets are
    smoothed, limited to 40 % of the ring per second, and changes below the dead band are not sent. A person
    cut off by the frame, or nobody in the picture, leaves the ring where it is. It works while tracking is on
@@ -117,8 +121,8 @@ steered by what the person *looks like*. On the **Focus** tab:
    the head about to be still, and (d) closes a gap of 3 % or more at least every 3 s even if it never is.
    The ring position is not read while tracking.
 
-Ring position is close to a straight line in the person's size (the size is one over the distance), so two
-points make the map; more marks bend it. The phone's own focus is no longer used as a source: it reports
+Ring position is close to a straight line in the person's size (the size is one over the distance) near the
+marks. With one mark the ring stays there; two make a line; more bend it. The map is made of the marks alone. The phone's own focus is no longer used as a source: it reports
 nothing on a Continuity Camera. Not yet tried on a real motor with the wheel: start with the switch off,
 turn the wheel, then follow.
 
