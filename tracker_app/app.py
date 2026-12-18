@@ -500,6 +500,10 @@ class Window(QMainWindow):
         mode_row.addWidget(self.slide_choice, 1)
         self.slide_mode.setVisible(False)
         left.addWidget(self.slide_mode)
+        self.slide_warning = theme.label("", "muted", wrap=True)
+        self.slide_warning.setStyleSheet(f"color: {theme.AMBER};")
+        self.slide_warning.setVisible(False)
+        left.addWidget(self.slide_warning)
         left.addWidget(self._manual_panel())
 
         buttons = QHBoxLayout()
@@ -779,7 +783,14 @@ class Window(QMainWindow):
                                                                                   "moves."),
         ):
             numeric.add(self.slider(text, key, lo, hi, step)).setToolTip(tip)
-        return self._page(presets, feel, model, numeric, quality, manual, limits)
+        hand = theme.Card("Handheld look",
+                          "A slow, uneven sway on top of the tracking, as if the camera were held in the hands. It "
+                          "works while tracking is on. The head cannot do a fast tremble, and has no roll. Start "
+                          "small: a long lens shows even half a degree clearly.")
+        hand.add(self.check("Sway like a hand-held camera", "handheld"))
+        hand.add(self.slider("Amount, degrees", "handheld_amount", 0.1, 2.0, 0.1))
+        hand.add(self.slider("Speed, Hz", "handheld_speed", 0.2, 1.2, 0.1))
+        return self._page(presets, feel, hand, model, numeric, quality, manual, limits)
 
     def _slider_tab(self):
         follow = theme.Card("Follow distance")
@@ -997,6 +1008,7 @@ class Window(QMainWindow):
 
     def lens_changed(self):
         """Another lens is chosen, added or deleted: every place that shows it follows."""
+        self.rig.lens_changed()
         self.safety_tab.fill()
         self.fill_focus_lens()
         self.s.save()
@@ -1452,7 +1464,10 @@ class Window(QMainWindow):
             logging.info("rig keys_done: %s", data)
             self.keys_card.on_done(data)
         elif kind == "status":
-            if data["slide"] is not None:
+            self.show_slide_problem(data.get("slide_problem"))
+            if data["slide"] is None:
+                self.rail_label.setText("Position: unknown")
+            else:
                 self.keys_card.on_position(data["slide"])
                 window = data["window"]
                 edges = f"  ·  range {window[0]:.1f} … {window[1]:.1f}" if window else ""
@@ -1499,6 +1514,17 @@ class Window(QMainWindow):
                         "Privacy & Security → Bluetooth), then press Scan.")
             self.say(text)
             self.group_label.setText(text)
+
+    def show_slide_problem(self, text):
+        """Said under the switch on the main page, and once in the log, while the slider cannot follow."""
+        text = text if text and self.s.slide_follow else ""
+        if text == self.slide_warning.text():
+            return
+        self.slide_warning.setText(text)
+        self.slide_warning.setVisible(bool(text))
+        if text:
+            logging.info("slider: %s", text)
+            self.say(text)
 
     def show_units(self, units):
         self.unit_list.clear()

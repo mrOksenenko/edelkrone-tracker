@@ -29,6 +29,10 @@ class Settings:
     swap_axes: bool = False              # the unit reported as pan really tilts
     pan_range: float = 75.0              # degrees from where tracking was switched on
     tilt_range: float = 30.0
+    # handheld look, added on top of the tracking
+    handheld: bool = False
+    handheld_amount: float = 0.5         # degrees: how far the picture sways either way
+    handheld_speed: float = 0.5          # Hz: the main sway; the head smooths away anything much above 1 Hz
     # lost target
     search_enabled: bool = True
     follow_time: float = 2.5             # keep turning the way it left
@@ -56,6 +60,7 @@ class Settings:
     focus_smooth: float = 1.0            # s: smoothing of the target ring position
     focus_deadband: float = 0.5          # percent: smaller changes are not sent
     focus_lead: float = 0.7              # s: the ring is aimed this far ahead, along the trend of the person's size
+    focus_learned_lens: str = ""         # the lens the ring was last swept for: only for it is what the head kept used
     focus_drag_rate: float = 30.0        # percent of the ring per second when the marker on the bar is dragged
     focus_max_rate: float = 40.0         # percent per second the target may move at most
     head_model: bool = True              # allow for what the head was already told and has not done yet

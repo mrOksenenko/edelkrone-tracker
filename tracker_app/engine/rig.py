@@ -40,12 +40,30 @@ NUM_PERIOD = 0.2            # s: every axis gets its target at this steady pace 
 NUM_AHEAD = 0.25            # s: the sent target is this far ahead on the target's own speed, so the head does
                             # not run out of road before the next one arrives and slow down for it
 NUM_KEEPALIVE = 1.0         # s: a target is repeated at least this often while following
+FOCUS_CHECKS = 5          # times the head is asked after connecting whether it kept the ring
+FOCUS_CHECK_EVERY = 2.0   # s between the askings
 FOCUS_BIG = 3.0             # percent: what counts as a big gap
 RAIL_MARGIN = 2.0
 
 
 def wrap(deg: float) -> float:
     return (deg + 180.0) % 360.0 - 180.0
+
+
+SHAKE_PARTS = ((0.6, 0.55, 0.0, 1.9), (1.0, 0.30, 2.3, 4.1), (1.7, 0.15, 5.0, 0.7))
+#              (times the set speed, share of the set amount, phase of pan, phase of tilt): three waves that do
+#              not repeat in step, so the sway does not look like a loop, and it always comes back to the middle
+SHAKE_TILT = 0.7          # a hand moves less up and down than sideways
+
+
+def handheld(t: float, amount: float, speed: float, head_dps: float) -> tuple[float, float]:
+    """The stick command (pan, tilt) that sways the head like a hand-held camera: the speed of a bounded wave."""
+    out = []
+    for phase_at, size in ((2, amount), (3, amount * SHAKE_TILT)):
+        dps = sum(size * part[1] * 2 * math.pi * speed * part[0] * math.cos(2 * math.pi * speed * part[0] * t
+                                                                          + part[phase_at]) for part in SHAKE_PARTS)
+        out.append(dps / max(head_dps, 1.0))
+    return out[0], out[1]
 
 
 class Rig:
@@ -77,9 +95,13 @@ class Rig:
         self._slide_hand = (0, 0.0)      # slider buttons: direction -1/0/+1, when it was last repeated
         self._lit = False                # laser state during a drawing
         self._focus_ok = False           # the device knows the ends of the ring
+        self._focus_fitted = False       # the head has a focus motor
+        self._focus_checks = 0           # how many more times to ask the head whether it kept the ends
+        self._focus_check_at = 0.0
         self._focus_want = None          # (percent, time) asked for by the follower
         self._focus_hand = (0, 0.0)      # direction of a held button, when
         self._focus_dial = None          # (percent, when) asked for by the wheel in the window
+        self._shake_peak = 0.0           # how much of the stick is the hand-held sway right now
         self._focus_drag = None          # percent the marker on the bar was dragged to; the ring runs there at its own speed
         self._focus_last = None          # last percent sent
         self._focus_sent_t = 0.0
@@ -202,6 +224,39 @@ class Rig:
         self.cancel_draw()
         self.disarm()
         self._jobs.put(("slide", lambda: self._slide_to(cm)))
+
+    def lens_changed(self):
+        """Another lens is chosen: the ends the head keeps are of the lens it was swept for, and of no other."""
+        if self.s.focus_learned_lens and self.s.focus_learned_lens != self.s.lens_name:
+            self._focus_ok, self._focus_checks = False, 0
+            self._focus_want, self._focus_drag, self._focus_dial = None, None, None
+        elif not self._focus_ok and self.device is not None and self._focus_fitted:
+            self._focus_checks, self._focus_check_at = 1, 0.0        # back to the swept lens: ask the head again
+
+    def _check_ring(self, now: float):
+        """Asks the head whether it still knows the ends of the ring. It only reads: the motor does not move.
+        Asked a few times, as the head's state can arrive a little after the connection."""
+        if self._focus_ok or not self._focus_checks or now < self._focus_check_at or self.armed:
+            return
+        if self.s.focus_learned_lens and self.s.focus_learned_lens != self.s.lens_name:
+            self._focus_checks = 0
+            self.emit("say", f"The ring was last learned for {self.s.focus_learned_lens}. "
+                             f"For {self.s.lens_name} press Learn the ring.")
+            return
+        self._focus_checks -= 1
+        self._focus_check_at = now + FOCUS_CHECK_EVERY
+        try:
+            percent = self.device.focus.percent()
+        except Exception as e:
+            if not self._focus_checks:
+                logging.info("focus: the head does not know the ring (%s: %s)", type(e).__name__, e)
+                self.emit("say", "The head does not know the ring (it has been switched off): press Learn the ring.")
+            return
+        self._focus_checks = 0
+        self._focus_ok = True
+        self._focus_pct = self._focus_last = percent
+        logging.info("focus: the head kept the ring of %s, no sweep needed", self.s.lens_name)
+        self.emit("focus_pos", percent)
 
     def focus_setup(self):
         self.cancel_draw()
@@ -355,6 +410,7 @@ class Rig:
         try:
             self.drive(time.monotonic())
             now = time.monotonic()
+            self._check_ring(now)
             self._focus_safely(now)
             if self._laser_until and now >= self._laser_until:
                 self._laser_off()
@@ -378,6 +434,7 @@ class Rig:
             self._drive_plot(now)
             return
         axes = {}
+        self._shake_peak = 0.0
         fresh = now - self._stamp < 0.5
         player = self._keys_speed(now)       # None: no keypoint run, else the slide speed
         if self.armed:
@@ -391,6 +448,10 @@ class Rig:
                 slide = self._limit_slide(cmd.slide)
             if not self.armed:               # a backstop fired while deciding
                 return
+            if self.s.handheld and not cmd.search:
+                shake = handheld(now, self.s.handheld_amount, self.s.handheld_speed, self.s.head_dps)
+                pan, tilt = (max(-1.0, min(1.0, v + d)) for v, d in zip((pan, tilt), shake))
+                self._shake_peak = max(abs(d) for d in shake)
             for name, value in (("pan", pan), ("tilt", tilt), ("slide", slide)):
                 if name in self.axes:
                     axes[name] = value
@@ -515,7 +576,7 @@ class Rig:
                 axes = {{"pan": "tilt", "tilt": "pan"}.get(k, k): v for k, v in axes.items()}
             self.device.move.joystick(**axes)
             self._driving = True
-            if max([abs(v) for k, v in axes.items() if k in ("pan", "tilt")] or [0.0]) > FOCUS_STILL:
+            if max([abs(v) for k, v in axes.items() if k in ("pan", "tilt")] or [0.0]) > FOCUS_STILL + self._shake_peak:     # the sway is no move
                 self._busy_t = time.monotonic()
         elif self._driving:
             self._driving = False
@@ -649,13 +710,28 @@ class Rig:
             return 0.0
         return speed * min(1.0, max(0.3, room / 6.0))   # slow down near the end
 
+    def slide_problem(self) -> str | None:
+        """Why the slider cannot be driven by the tracker, in words, or None. An unknown position or a carriage
+        outside the marked ends stops it without a sound, so it has to be said."""
+        if self.device is None or "slide" not in self.axes:
+            return None
+        pos = self._slide_pos()
+        if pos is None:
+            return ("The slider does not report its position, so it is not moved. Check the module and its cable, "
+                    "then Scan and Connect again.")
+        window = self.slide_window()
+        if window and not window[0] - 0.5 <= pos <= window[1] + 0.5:
+            return (f"The carriage reads {pos:.1f} cm, outside the marked ends {window[0]:.1f} … {window[1]:.1f}: "
+                    f"mark both ends of the rail again (Slider tab).")
+        return None
+
     def _report(self):
         status = self.device.status
         pose = status.pose
         self.emit("status", {
             "pan": pose.pan_deg, "tilt": pose.tilt_deg, "slide": pose.slide_cm,
             "battery": getattr(status, "battery_percent", None),
-            "window": self.slide_window(),
+            "window": self.slide_window(), "slide_problem": self.slide_problem(),
         })
 
     # ---- jobs ------------------------------------------------------------------
@@ -691,11 +767,11 @@ class Rig:
         self.emit("connected", {"name": device.info.name, "axes": sorted(self.axes),
                                 "modules": list(device.info.modules), "focus": "focus" in caps,
                                 "laser": "target" in caps})
-        if "focus" in caps:                          # a unit that kept the lens ends since it was switched on
-            with suppress(Exception):
-                self._focus_pct = device.focus.percent()
-                self._focus_ok = True
-                self.emit("focus_pos", self._focus_pct)
+        self._focus_fitted = "focus" in caps
+        self._focus_checks = 0
+        if self._focus_fitted:                       # a unit that kept the lens ends since it was switched on
+            self._focus_checks, self._focus_check_at = FOCUS_CHECKS, 0.0
+            self._check_ring(time.monotonic())
 
     def _disconnect(self):
         self.cancel_keys()
@@ -754,7 +830,9 @@ class Rig:
         finally:
             self.emit("focus_sweep", False)
         logging.info("focus: the ring is learned (%.0f s)", time.monotonic() - began)
-        self._focus_ok = True
+        self._focus_ok, self._focus_checks = True, 0
+        self.s.focus_learned_lens = self.s.lens_name
+        self.s.save()
         self._focus_pct = self._focus_last = self.device.focus.percent()
         self.emit("focus", self._focus_pct)
 

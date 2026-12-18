@@ -20,6 +20,9 @@ on a wall while a second camera, on a tripod, takes a long exposure. It needs a 
 run **Rehearse** once (laser off) to measure the time, set the shown exposure, then **Draw with laser**
 and open the shutter when the app says so.
 
+If the slider cannot follow (its position is not reported, or the carriage reads outside the marked ends), the
+main page says so under the slider switch.
+
 ## Keypoints for the slider or the boom
 
 On the **Slider** tab, record positions with **Add current position** (or type them), then **Play**:
@@ -40,6 +43,12 @@ turns or changes size). ViT needs the model file `tracker_app/models/object_trac
 OpenCV Zoo, `models/object_tracking_vittrack`); the build puts it into the app. Without the file the app says so
 and uses Apple Vision.
 A focus map made with a person does not fit an object: mark the points again with the object in the picture.
+
+## Handheld look
+
+*Motion* tab → *Handheld look*: while tracking is on, a slow uneven sway is added to pan and tilt, as if the camera
+were held in the hands (*Amount* in degrees, *Speed* in Hz). The head answers late and softly, so only a slow sway
+comes through (above about 1 Hz little is left), and it has no roll. Add a fast tremble in the edit.
 
 ## Safety zone
 
@@ -136,6 +145,13 @@ steered by what the person *looks like*. On the **Focus** tab:
    (*Aim ahead*, along the trend of the person's size), (c) moves it only when the tracker's own forecast shows
    the head about to be still, and (d) closes a gap of 3 % or more at least every 3 s even if it never is.
    The ring position is not read while tracking.
+
+**What is kept, and where.** Each lens's ends and points are in
+`~/Library/Application Support/edelkrone Tracker/settings.json`, outside the app, so replacing the app keeps them.
+*Learn the ring* is about the motor, not the lens: the head remembers the stops until it is switched off. After
+restarting or replacing the app with the head still on, **Connect** is enough: the app asks the head (the motor does
+not move) and uses what it kept, if the chosen lens is the one last swept. After switching the head off, or for another
+lens, press *Learn the ring* again. A lens swapped on the motor without choosing it in the list is not noticed.
 
 Ring position is close to a straight line in the person's size (the size is one over the distance) near the
 marks. With one mark the ring stays there; two make a line; more bend it. The map is made of the marks alone. The phone's own focus is no longer used as a source: it reports

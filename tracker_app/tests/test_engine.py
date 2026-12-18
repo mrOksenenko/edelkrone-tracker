@@ -1,5 +1,7 @@
 """Checks the tracking and safety logic against a stand-in rig. Touches no hardware."""
 import math
+import os
+import tempfile
 import sys
 import threading
 import time
@@ -8,6 +10,9 @@ from pathlib import Path
 import numpy as np
 from types import SimpleNamespace as NS
 
+# Nothing a test saves may reach the person's own settings and recordings: the app's folders hang off HOME,
+# which is moved to a throwaway place before anything of the app is imported.
+os.environ["HOME"] = tempfile.mkdtemp(prefix="tracker-tests-")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from engine import draw, focus, font, grouping, keys, optics, vision
@@ -1624,6 +1629,69 @@ def test_the_vit_tracker_needs_its_model_file_and_follows_a_patch_when_it_is_the
     for _ in range(3):
         boxes = tracker(frame(0, 0, with_patch=False))
     assert boxes == [] and tracker.tracker is None
+
+
+def test_the_handheld_sway_stays_small_comes_back_and_only_moves_an_armed_head():
+    from engine.rig import handheld
+    dt, angle, seen = 0.02, [0.0, 0.0], []
+    for i in range(3000):                                               # a minute of sway
+        for axis, v in enumerate(handheld(i * dt, 0.5, 0.5, 13.0)):
+            angle[axis] += v * 13.0 * dt
+        seen.append(tuple(angle))
+    for axis in (0, 1):
+        values = [a[axis] for a in seen]
+        assert 0.2 < max(values) - min(values) < 2.0, "bounded: it sways and does not drift away"
+    rig, device = rig_with(Settings(handheld=True, handheld_amount=1.0))
+    sent = []
+    rig._send = lambda axes: sent.append(axes)
+    rig.drive(time.monotonic())
+    assert not any(sent[-1].values()), "no sway before tracking is on"
+    rig.armed, rig.axes = True, {"pan", "tilt"}
+    rig._hold_in_range = lambda p, t: (p, t)
+    rig._limit_slide = lambda v: v
+    rig._pose = lambda: NS(pan_deg=0.0, tilt_deg=0.0)
+    rig.drive(time.monotonic())
+    assert any(abs(v) > 0.01 for v in sent[-1].values()), sent[-1]
+
+
+def test_the_ring_the_head_kept_is_used_without_a_sweep_and_only_for_the_swept_lens():
+    s = Settings(lens_name="Samyang 16", focus_learned_lens="Samyang 16")
+    rig, device = rig_with(s)
+    rig._focus_fitted = True
+    answers = [RuntimeError("no state yet"), 42.0]
+
+    def percent():
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+    rig.device = NS(focus=NS(percent=percent))
+    said = []
+    rig.emit = lambda kind, data=None: said.append((kind, data))
+    rig._focus_ok, rig._focus_checks, rig._focus_check_at = False, 3, 0.0
+    rig._check_ring(10.0)
+    assert not rig._focus_ok, "not answered yet"
+    rig._check_ring(11.0)                                               # too soon
+    rig._check_ring(13.0)
+    assert rig._focus_ok and rig._focus_last == 42.0
+    s.lens_name = "Sony 50"
+    rig.lens_changed()
+    assert not rig._focus_ok, "another lens: its ends are not these"
+    s.lens_name = "Samyang 16"
+    answers.append(40.0)
+    rig.lens_changed()
+    rig._check_ring(20.0)
+    assert rig._focus_ok
+
+
+def test_a_slider_that_cannot_be_driven_says_why():
+    rig, device = rig_with(Settings(slide_min=-27.0, slide_max=25.0))
+    device.pose.slide_cm = 0.0
+    assert rig.slide_problem() is None
+    device.pose.slide_cm = 56.2
+    assert "outside the marked ends" in rig.slide_problem()
+    device.pose.slide_cm = None
+    assert "does not report its position" in rig.slide_problem()
 
 
 if __name__ == "__main__":
