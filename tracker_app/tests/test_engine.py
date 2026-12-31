@@ -113,7 +113,8 @@ def test_wrong_direction_trips_the_backstop():
 
 
 def test_slider_stays_in_window_and_keeps_tracking():
-    rig, device = rig_with(Settings(slide_min=-10, slide_max=8))
+    rig, device = rig_with()
+    rig.span = (-10.0, 8.0)                               # between the two points
     rig.arm()
     step(rig, Command(slide=-1.0), 80)
     assert rig.armed and -11.0 <= device.pose.slide_cm <= -9.5
@@ -504,7 +505,7 @@ def test_keys_refuse_plans_that_cannot_run():
     assert keys.problem(keys.Plan([]), window)
     assert keys.problem(keys.Plan([1.0], "loop"), window)
     assert keys.problem(keys.Plan([1.0, 30.0]), window)
-    assert keys.problem(keys.Plan([1.0, 2.0]), None)
+    assert not keys.problem(keys.Plan([1.0, 30.0]), None)       # no ends beyond the points themselves
     assert keys.problem(keys.Plan([1.0, 2.0], speed=0.0), window)
     assert not keys.problem(keys.Plan([1.0, 2.0], "loop"), window)
     assert "Loop" not in keys.describe(keys.Plan([1.0, 2.0], "once"), 0.0) or True
@@ -517,9 +518,9 @@ def test_keys_description_says_what_will_happen():
 
 
 def keys_rig(points, mode="once", **kw):
-    rig, device = rig_with(Settings(slide_min=-30.0, slide_max=30.0))
+    rig, device = rig_with()
+    rig.span = (-30.0, 30.0)
     device.pose.slide_cm = 0.0
-    rig._slide_start = 0.0
     return rig, device, keys.Plan(points, mode, **kw)
 
 
@@ -541,7 +542,7 @@ def test_rig_drives_the_slider_along_keypoints_and_the_head_keeps_tracking():
     assert any(sent[0] > 0.2 for sent in device.sent)      # while the head went on turning
 
 
-def test_rig_keypoints_stop_on_stop_and_never_leave_the_rail():
+def test_rig_keypoints_stop_on_stop_and_need_a_slider():
     rig, device, plan = keys_rig([10.0, 20.0], "loop", speed=0.5, ease=False)
     assert rig.play_keys(plan)
     for i in range(30):
@@ -551,11 +552,7 @@ def test_rig_keypoints_stop_on_stop_and_never_leave_the_rail():
     rig.drive(110.0)
     assert not rig.keys_running
     assert rig.device.sent[-1][2] == 0.0 or rig.device.stops > 0
-    rig2, device2, plan2 = keys_rig([10.0, 29.0], speed=0.5, ease=False)
-    rig2.s.slide_max = 25.0
     errors = []
-    rig2.emit = lambda kind, data=None: errors.append(kind)
-    assert not rig2.play_keys(plan2) and errors == ["error"]          # 29 cm is outside the rail window
     head_only, _ = rig_with(axes=("pan", "tilt"))
     head_only.emit = lambda kind, data=None: errors.append(kind)
     assert not head_only.play_keys(keys.Plan([1.0]))
@@ -570,27 +567,99 @@ def test_other_slider_commands_end_a_keypoint_run():
         assert not rig.keys_running
 
 
-def test_slider_buttons_drive_inside_the_range_and_go_stale():
-    rig, device = rig_with(Settings(slide_min=-10.0, slide_max=10.0, slide_hand_speed=0.4))
+def test_slider_buttons_drive_without_ends_and_go_stale():
+    rig, device = rig_with(Settings(slide_hand_speed=0.4))
+    rig.span = (-1.0, 1.0)                                 # the points do not hold the buttons back
+    device.pose.slide_cm = 40.0
     rig.slide_hand(1)
     for i in range(3):
         rig.drive(time.monotonic())
     assert device.sent[-1][2] == 0.4
-    device.pose.slide_cm = 10.5                           # past the end: no further that way
-    rig.drive(time.monotonic())
-    assert device.sent[-1][2] == 0.0
     rig.slide_hand(-1)
     rig.drive(time.monotonic())
-    assert device.sent[-1][2] < 0
+    assert device.sent[-1][2] == -0.4
     rig._slide_hand = (-1, time.monotonic() - 1.0)         # the button was let go but the release got lost
     count, stops = len(device.sent), device.stops
     rig.drive(time.monotonic())
     assert len(device.sent) == count and device.stops == stops + 1    # nothing more is sent, the device is stopped
     rig.s.invert_slide_hand = True
-    device.pose.slide_cm = 0.0
     rig.slide_hand(1)
     rig.drive(time.monotonic())
     assert device.sent[-1][2] < 0                          # swapped
+    device.pose.slide_cm = None                            # no position: an obstacle could not be seen
+    device.move.joystick = lambda pan=0.0, tilt=0.0, slide=0.0: device.sent.append((pan, tilt, slide))
+    rig.slide_hand(1)
+    rig.drive(time.monotonic())
+    assert device.sent[-1][2] == 0.0
+
+
+def test_a_carriage_that_does_not_move_is_an_obstacle_until_a_reconnect():
+    rig, device = rig_with(Settings(slide_hand_speed=0.4))
+    events = []
+    rig.emit = lambda kind, data=None: events.append((kind, data))
+    device.move.joystick = lambda pan=0.0, tilt=0.0, slide=0.0: device.sent.append((pan, tilt, slide))   # stuck
+    for i in range(50):                                    # five seconds of pushing, let go now and then
+        rig._slide_hand = (1, 100.0 + i * 0.1) if i % 10 else (0, 0.0)
+        rig.drive(100.0 + i * 0.1)
+    assert rig.blocked and [k for k, _ in events].count("obstacle") == 1
+    assert "Reconnect" in rig.slide_problem()
+    rig.slide_hand(-1)                                     # neither way any more
+    rig.drive(time.monotonic())
+    assert rig._slide_hand == (0, 0.0)
+    assert not rig.play_keys(keys.Plan([0.0, 10.0]))
+    rig.attach(device)                                     # connected again
+    assert not rig.blocked and rig.slide_problem() is None
+
+
+def test_a_keypoint_run_that_meets_an_obstacle_says_so():
+    rig, device, plan = keys_rig([10.0, 20.0], "loop", speed=0.5, ease=False)
+    events = []
+    rig.emit = lambda kind, data=None: events.append((kind, data))
+    device.move.joystick = lambda pan=0.0, tilt=0.0, slide=0.0: None
+    assert rig.play_keys(plan)
+    for i in range(60):
+        rig.drive(100.0 + i * 0.1)
+    kinds = [k for k, _ in events]
+    assert rig.blocked and not rig.keys_running and kinds.count("obstacle") == 1 and "error" not in kinds
+    assert "Reconnect" in events[-1][1]["error"]
+
+
+def test_the_slider_does_not_follow_until_two_points_bound_it():
+    rig, device = rig_with()
+    rig.arm()
+    step(rig, Command(slide=1.0), 5)
+    assert device.pose.slide_cm == 0.0
+
+
+def test_the_two_points_live_as_long_as_the_connection():
+    from PySide6.QtWidgets import QApplication
+    import app as ui
+    qt = QApplication.instance() or QApplication([])
+    from engine import lenslib
+    s = Settings(key_mode="pingpong")
+    lenslib.ensure(s)
+    w = ui.Window(s, live=False)
+    card, said = w.keys_card, []
+    w.warn, w.confirm = said.append, lambda text: True
+    assert not w.s.slide_follow and w.s.key_mode == "loop"
+    info = {"name": "HeadPLUS", "axes": ["pan", "tilt", "slide"], "modules": [], "focus": False, "laser": False}
+    w.apply_connected(info)
+    card.set_point("A")                                    # no position yet
+    assert card.points["A"] is None and len(said) == 1
+    card.on_position(5.0)
+    card.set_point("A")
+    card.set_point("B")                                    # moved by hand, but the slider did not say so
+    assert len(said) == 2 and "did not change" in said[-1] and w.rig.span is None
+    assert not card.play_button.isEnabled()
+    card.on_position(-7.0)
+    card.set_point("B")
+    assert w.rig.span == (-7.0, 5.0) and card.play_button.isEnabled()
+    assert card.plan().points == [5.0, -7.0]
+    card.delete("A")
+    assert w.rig.span is None
+    w.apply_connected(None)
+    assert card.points == {"A": None, "B": None}
+    w.close()
 
 
 def test_slider_buttons_beat_keypoints_and_keep_the_head_going():
@@ -653,15 +722,16 @@ def test_zone_grows_with_a_wider_lens_and_warns_when_it_exceeds_the_phone():
     assert optics.zone(optics.Lens(12.48, 7.02, 16.0), 0.0, 16 / 9) is None
 
 
-def test_settings_keep_keypoints_and_the_camera():
+def test_settings_keep_the_camera_and_drop_old_rail_marks():
     from tempfile import TemporaryDirectory
     with TemporaryDirectory() as d:
         path = Path(d) / "s.json"
-        s = Settings(key_points=[1.5, -4.0], key_mode="pingpong", lens_focal=24.0)
+        s = Settings(key_mode="loop", lens_focal=24.0)
         s.save(path)
         back = Settings.load(path)
-        assert back.key_points == [1.5, -4.0] and back.key_mode == "pingpong" and back.lens_focal == 24.0
-        assert Settings().key_points == [] and Settings().key_points is not Settings().key_points
+        assert back.key_mode == "loop" and back.lens_focal == 24.0
+        path.write_text('{"key_points": [1.0], "slide_min": -16.8, "slide_max": -20.9}')
+        Settings.load(path)                                  # an older file with rail marks still opens
 
 
 # ---- a better tracker --------------------------------------------------------------------
@@ -1136,10 +1206,11 @@ def test_numeric_follow_moves_a_target_ahead_of_the_head_and_never_too_far():
 
 
 def test_numeric_follow_leaves_the_slider_alone_when_it_stays_and_respects_the_window():
-    s = Settings(numeric_follow=True, slide_follow=False, slide_min=-1.0, slide_max=1.0)
+    s = Settings(numeric_follow=True, slide_follow=False)
     rig = Rig(s, sdk=object())
     device = NumericDevice()
     rig.attach(device)
+    rig.span = (-1.0, 1.0)
     rig.arm()
     for i in range(10):
         rig._cmd, rig._stamp = Command(0.0, 0.0, 1.0, 0), 100.0 + i * 0.1
@@ -1685,11 +1756,8 @@ def test_the_ring_the_head_kept_is_used_without_a_sweep_and_only_for_the_swept_l
 
 
 def test_a_slider_that_cannot_be_driven_says_why():
-    rig, device = rig_with(Settings(slide_min=-27.0, slide_max=25.0))
-    device.pose.slide_cm = 0.0
+    rig, device = rig_with()
     assert rig.slide_problem() is None
-    device.pose.slide_cm = 56.2
-    assert "outside the marked ends" in rig.slide_problem()
     device.pose.slide_cm = None
     assert "does not report its position" in rig.slide_problem()
 

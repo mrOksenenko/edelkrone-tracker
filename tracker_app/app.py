@@ -437,10 +437,16 @@ class Preview(QWidget):
                           ((event.position().y() - r.y()) / r.height() - fy) / fh)
 
 
+BUILD = 3                   # the number of this build, shown in the header
+FOLLOW_SHOWN = False        # the slider following the subject is put away for now
+
+
 class Window(QMainWindow):
     def __init__(self, settings: Settings, live: bool = True):
         super().__init__()
         self.s = settings
+        if not FOLLOW_SHOWN:
+            settings.slide_follow = False
         self.live = live
         self.bridge = Bridge()
         self.rig = Rig(settings, emit=lambda kind, data=None: self.bridge.rig.emit(kind, data))
@@ -470,6 +476,7 @@ class Window(QMainWindow):
         layout.addLayout(left, 1)
         header = QHBoxLayout()
         header.addWidget(theme.label("edelkrone Tracker", "title"))
+        header.addWidget(theme.label(f"Build {BUILD}", "muted"))
         header.addStretch(1)
         self.device_badge = theme.label("Not connected", "badge")
         self.state_badge = theme.label("Idle", "badge")
@@ -801,24 +808,21 @@ class Window(QMainWindow):
         follow.add(self.slider("React to a size change of", "slide_deadzone", 0.03, 0.3, 0.01))
         follow.add(self.check("Invert direction", "invert_slide"))
 
-        rail = theme.Card("Rail", "The slider cannot tell where the rail ends. Hold a button until the carriage "
-                                  "reaches an end, then mark it. A 2 cm margin is added. Measure again after "
-                                  "the module has been switched off.")
-        self.rail_label = rail.add(theme.label("Position: –"))
+        move = theme.Card("Move the carriage", "Hold a button: the carriage drives while it is held. It has no "
+                                               "ends here, so watch it.")
+        self.rail_label = move.add(theme.label("Position: –"))
         holds = []
         for text, direction in (("Hold: toward subject", -1), ("Hold: away", 1)):
             b = theme.button(text)
-            b.pressed.connect(lambda d=direction: self.rig.jog(d))
-            b.released.connect(lambda: self.rig.jog(0))
+            b.pressed.connect(lambda d=direction: self.hold_slide(d))
+            b.released.connect(lambda: self.hold_slide(0))
             holds.append(b)
-        rail.row(*holds)
-        rail.row(theme.button("Mark near end", on_click=lambda: self.rig.mark_end("toward")),
-                 theme.button("Mark far end", on_click=lambda: self.rig.mark_end("away")))
-        rail.add(theme.button("Move to the middle", on_click=self.slide_middle))
-        rail.add(self.slider("Speed of the buttons under the picture", "slide_hand_speed", 0.05, 1.0, 0.05))
-        rail.add(self.check("Swap the two buttons (for a jib: which way is up)", "invert_slide_hand"))
+        move.row(*holds)
+        move.add(self.slider("Speed of the hold buttons", "slide_hand_speed", 0.1, 1.0, 0.05))
+        move.add(self.check("Swap the two directions (for a jib: which way is up)", "invert_slide_hand"))
         self.keys_card = KeysCard(self)
-        self.slider_page = self._page(self.keys_card, follow, rail)
+        self.slider_page = self._page(move, self.keys_card, follow)
+        follow.setVisible(FOLLOW_SHOWN)
         return self.slider_page
 
     def _focus_tab(self):
@@ -1353,7 +1357,7 @@ class Window(QMainWindow):
             self.rig.arm()
 
     def hold_slide(self, direction):
-        """A slider button went down (-1, +1) or up (0). Drives while held, within the rail range."""
+        """A slider button went down (-1, +1) or up (0). Drives while held."""
         self.slide_held = direction
         if direction:
             self.rig.slide_hand(direction)
@@ -1372,15 +1376,6 @@ class Window(QMainWindow):
         for stick in (self.pan_stick, self.tilt_stick):
             stick.release()
         self.rig.stop()
-
-    def slide_middle(self):
-        window = self.rig.slide_window()
-        if window is None:
-            self.say("The slider is not connected.")
-            return
-        middle = (window[0] + window[1]) / 2
-        if self.confirm(f"The slider will drive to the middle of its range ({middle:.1f} cm). Is the path clear?"):
-            self.rig.slide_to(middle)
 
     def focus_setup(self):
         logging.info("focus calibration: learn the ring pressed")
@@ -1465,16 +1460,15 @@ class Window(QMainWindow):
             self.keys_card.on_done(data)
         elif kind == "status":
             self.show_slide_problem(data.get("slide_problem"))
-            if data["slide"] is None:
-                self.rail_label.setText("Position: unknown")
-            else:
-                self.keys_card.on_position(data["slide"])
-                window = data["window"]
-                edges = f"  ·  range {window[0]:.1f} … {window[1]:.1f}" if window else ""
-                self.rail_label.setText(f"Position: {data['slide']:.1f} cm{edges}")
-        elif kind == "limits":
-            self.say(f"Slider limits: {data[0]} … {data[1]} cm")
-            self.keys_card.refresh_list()
+            self.keys_card.on_position(data["slide"])
+            where = "unknown" if data["slide"] is None else f"{data['slide']:.1f} cm"
+            self.rail_label.setText(f"Position: {where}")
+        elif kind == "obstacle":
+            self.hold_slide(0)                   # the release may be lost to the message box
+            logging.info("rig obstacle: %s", data)
+            self.keys_card.status.setText(data)
+            self.say(data)
+            self.warn(data)
         elif kind == "focus":
             self.focus_pct = data
             self.focus_dial.set_value(data)
@@ -1516,8 +1510,8 @@ class Window(QMainWindow):
             self.group_label.setText(text)
 
     def show_slide_problem(self, text):
-        """Said under the switch on the main page, and once in the log, while the slider cannot follow."""
-        text = text if text and self.s.slide_follow else ""
+        """Said under the picture, and once in the log, while the slider cannot be driven."""
+        text = text or ""
         if text == self.slide_warning.text():
             return
         self.slide_warning.setText(text)
@@ -1557,9 +1551,10 @@ class Window(QMainWindow):
         self.pan_stick.setEnabled("pan" in axes)
         self.tilt_stick.setEnabled("tilt" in axes)
         self.slider_page.setEnabled("slide" in axes)
+        self.keys_card.clear()                   # the points live as long as this connection
         crane = bool(info and self.is_crane(info))
         self.slide_row.setVisible("slide" in axes)
-        self.slide_mode.setVisible("slide" in axes)
+        self.slide_mode.setVisible(FOLLOW_SHOWN and "slide" in axes)
         self.slide_mode_title.setText("Boom in tracking" if crane else "Slider in tracking")
         self.slide_title.setText("Boom" if crane else "Slider")
         self.slide_minus.setText("▼  Down" if crane else "◀  Toward subject")

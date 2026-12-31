@@ -1,9 +1,34 @@
 # edelkrone Tracker
 
-A macOS app that keeps a person in frame with edelkrone motion gear. The camera sits on the head,
-the Mac finds the person or face in its picture, and the head (and optionally the slider) follows.
+[Русская версия](README.ru.md)
+
+A macOS app that keeps a person in frame with edelkrone motion gear. The camera sits on the head, the Mac
+finds the person, face or chosen object in its picture, and the head follows. A slider can be driven by hand
+or between two points while the head goes on following.
 
 Used with: HeadPLUS V1 (with focus motor), Motor Module V2 slider, iPhone or Sony a6300 as the camera.
+
+## What the app does
+
+| Tab / place | Functions |
+| --- | --- |
+| Main page | Preview, framing (keys 1, 2, 3: left third, centre, right third), manual pan and tilt sticks, hold buttons for the slider, **Start tracking** (T), **Stop** (Space or Esc) |
+| Devices | Scan and connect the head and modules; choose and connect the camera |
+| Tracking | What to follow (whole person, face, object), point on the body to hold, position in the frame, search when the subject is lost, tracking data, report, head learning |
+| Motion | Presets (Smooth, Normal, Fast), response and smoothness, head model, handheld look, travel limits, numeric follow |
+| Slider | Move the carriage, points A and B, a run once or in a loop, speed, slowing, wait |
+| Focus | Lenses, focus wheel, calibration of a lens, focus that follows the person |
+| Draw | Writing on a wall with the laser |
+| Safety | The part of the phone's picture that the shooting camera records; cameras and lenses |
+
+## Basic use
+
+1. Switch the equipment on and close the edelkrone app on the phone.
+2. **Devices**: **Scan**, tick the units that work together, **Connect**. Choose the camera, **Connect camera**.
+3. Aim with the sticks. Check that right turns right and up goes up; invert or swap them if not.
+4. Pick what to follow and where in the frame to hold it, then **Start tracking**. With several people,
+   right-click (two fingers) the one to follow.
+5. **Space** or **Esc** stops everything.
 
 ## Layout
 
@@ -20,17 +45,20 @@ on a wall while a second camera, on a tripod, takes a long exposure. It needs a 
 run **Rehearse** once (laser off) to measure the time, set the shown exposure, then **Draw with laser**
 and open the shutter when the app says so.
 
-If the slider cannot follow (its position is not reported, or the carriage reads outside the marked ends), the
-main page says so under the slider switch.
+## The slider: points A and B
 
-## Keypoints for the slider or the boom
+On the **Slider** tab, drive the carriage with the hold buttons (or push it by hand), press **Set here**
+for point A, move, and set point B. **Go to it** drives to one point; **Play** runs A → B once or A ↔ B
+in a loop, with a chosen speed, optional slowing into the points and a wait at each. Head tracking keeps
+running meanwhile.
 
-On the **Slider** tab, record positions with **Add current position** (or type them), then **Play**:
-once, in a loop, or back and forth. Pick the speed, whether it slows down into every point (and over how
-many cm) or keeps its speed and passes the middle points, and an optional wait at each point. Head
-tracking keeps running during the run, so the carriage travels and the head holds the face. It always
-stops at the ends and where the direction turns round, and stops if the carriage is blocked or the
-position is lost. Only the slide axis is driven: a JibONE boom counts, the JibPLUS arm axes do not.
+There are no rail ends to mark: the points are the working stretch, and the hold buttons have no limits.
+If the carriage is pushed for 3 s without moving (or a run loses the position), the app says to reconnect
+the equipment and leaves the slider alone until then. The points are forgotten when the equipment is
+disconnected or the app is closed. Moving by hand works only if the module reports it; if point B comes
+out the same as A, the app says so.
+
+The slider following the subject's distance is put away for now (`FOLLOW_SHOWN` in `app.py`).
 
 ## Following an object
 
@@ -71,8 +99,6 @@ a camera), or you can type it. Shift the zone to correct for the camera sitting 
   little behind their direction of travel. *Cinematic* sets a gentle combination, *Plain* resets it.
   In a simulation with 0.2 s of delay a walker's steady offset fell from 0.16 to about 0.05 of half the
   picture; real heads still need trying.
-- **Slider in tracking** (main page, shown while a slider or boom is connected): *Follows the person* keeps
-  the distance by driving the slider, *Stays where it is* leaves it alone so that only the head follows.
 - **Head model** (Motion tab): the head answers about half a second late and gets up to speed softly, so a
   tracker that steers by the picture alone always goes on too long and then has to come back. The tracker
   now remembers every command it sent, works out how much turning is still on its way (from the head's
@@ -180,6 +206,6 @@ Tests use a stand-in rig and touch no hardware:
 ## Safety
 
 - The app moves real hardware. Keep the motion path clear; **Space** or **Esc** stops.
-- The slider cannot tell where the rail ends. Mark both ends again after the module has been switched off.
+- The slider cannot tell where the rail ends and the hold buttons have no limits: watch the carriage.
 - The laser button uses an internal SDK command that is not officially supported.
 - The root scripts move devices as soon as they run. Read a script before starting it.

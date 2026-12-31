@@ -44,8 +44,6 @@ class Settings:
     slide_min_speed: float = 0.08
     slide_deadzone: float = 0.10
     invert_slide: bool = False
-    slide_min: float | None = None       # absolute cm; None = +-5 cm around where it was connected
-    slide_max: float | None = None
     hand_speed: float = 0.35             # head speed with a manual stick pushed all the way
     slide_hand_speed: float = 0.3        # the slider buttons in the window
     invert_slide_hand: bool = False      # swaps what they do: for a jib, which way is up
@@ -81,7 +79,6 @@ class Settings:
     lead_room: float = 0.0               # fraction of the frame: space left in the direction of travel
     record_data: bool = True             # write the numbers of every tracking session to a file
     # slider keypoints
-    key_points: list[float] = field(default_factory=list)    # cm, in the order of travel
     key_mode: str = "once"               # "once" | "loop" | "pingpong"
     key_speed: float = 0.3               # joystick fraction
     key_ease: bool = True                # slow down into every point

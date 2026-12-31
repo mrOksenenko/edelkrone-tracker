@@ -13,11 +13,13 @@ a = Analysis(["app.py"], pathex=["."], datas=datas, binaries=binaries, hiddenimp
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="edelkrone Tracker", console=False)
 coll = COLLECT(exe, a.binaries, a.datas, name="edelkrone Tracker")
-app = BUNDLE(coll, name="edelkrone Tracker.app", bundle_identifier="local.edelkrone.tracker",
+app = BUNDLE(coll, name="edelkrone Tracker.app", bundle_identifier="local.edelkrone.tracker", icon="icon.icns",
              info_plist={
                  "NSCameraUsageDescription": "The camera is used to see the person and point the head at them.",
                  "NSBluetoothAlwaysUsageDescription": "Bluetooth is used to control the edelkrone equipment.",
                  "NSCameraUseContinuityCameraDeviceType": True,
                  "NSHighResolutionCapable": True,
+                 "CFBundleShortVersionString": "сборка 3",
+                 "CFBundleVersion": "3",
                  "LSMinimumSystemVersion": "13.0",
              })

@@ -43,7 +43,7 @@ NUM_KEEPALIVE = 1.0         # s: a target is repeated at least this often while 
 FOCUS_CHECKS = 5          # times the head is asked after connecting whether it kept the ring
 FOCUS_CHECK_EVERY = 2.0   # s between the askings
 FOCUS_BIG = 3.0             # percent: what counts as a big gap
-RAIL_MARGIN = 2.0
+OBSTACLE = "Obstacle: the slider cannot move. Reconnect the equipment."
 
 
 def wrap(deg: float) -> float:
@@ -83,7 +83,9 @@ class Rig:
         self._traced = 0.0
         self._driving = False
         self._origin = None
-        self._slide_start = None
+        self.span = None                 # (low, high) cm of the two points set in the window, or None
+        self.blocked = False             # the carriage met an obstacle: nothing moves it until a reconnect
+        self._stall = None               # [direction, position, seconds pushed without moving, last time]
         self._sweep_dir = 0
         self._sweep_prev = 0.0
         self._flipped = 0.0
@@ -212,8 +214,8 @@ class Rig:
 
     def slide_hand(self, direction: int):
         """Slider (or boom) buttons in the window. Must be repeated while held: after 0.5 s it counts as zero.
-        Unlike jog() it keeps inside the rail window and uses the speed from the settings."""
-        if direction:
+        No ends: the carriage goes where it is driven, and an obstacle stops it (see `_push_slide`)."""
+        if direction and not self.blocked:
             self.cancel_keys()
             self._slide_hand = (direction, time.monotonic())
         else:
@@ -335,7 +337,7 @@ class Rig:
             self.emit("error", "Keypoints need a slider or a jib boom.")
             return False
         self.cancel_draw()
-        why = keys.problem(plan, self.slide_window())
+        why = OBSTACLE if self.blocked else keys.problem(plan, None)
         if why:
             self.emit("error", why)
             return False
@@ -361,18 +363,6 @@ class Rig:
 
     def _has_laser(self) -> bool:
         return "target" in {c.name.lower() for c in self.device.info.capabilities}
-
-    def mark_end(self, which: str):
-        """Remember where the slider is now as one end of its working range."""
-        pos = self._slide_pos()
-        if pos is None:
-            self.emit("error", "The slider position is unknown.")
-            return
-        if which == "toward":
-            self.s.slide_min = round(pos + RAIL_MARGIN, 1)
-        else:
-            self.s.slide_max = round(pos - RAIL_MARGIN, 1)
-        self.emit("limits", (self.s.slide_min, self.s.slide_max))
 
     def close(self):
         self.stop()
@@ -467,7 +457,7 @@ class Rig:
             axes["slide"] = player
         elif direction and "slide" in self.axes and now - stamp < 0.5:      # a button is held
             sign = -1 if self.s.invert_slide_hand else 1
-            axes["slide"] = self._limit_slide(direction * sign * self.s.slide_hand_speed)
+            axes["slide"] = self._push_slide(direction * sign * self.s.slide_hand_speed, now)
         if self.armed and now - self._traced > 1.0:           # for finding out what went wrong
             self._traced = now
             pose = self._pose()
@@ -485,10 +475,9 @@ class Rig:
             return None
         pos = self._slide_pos()
         speed = 0.0 if player.done else player.step(now, pos)
-        window = self.slide_window()
-        if not player.done and pos is not None and window is not None and (
-                (speed > 0 and pos >= window[1]) or (speed < 0 and pos <= window[0])):
-            player.fail("The slider reached the end of its range. Stopped.")
+        if player.done and player.blocked:
+            player.error = OBSTACLE
+            self._obstacle()
         if player.done:
             self._end_keys()
             return None
@@ -502,7 +491,7 @@ class Rig:
         player, self._keys = self._keys, None
         if player is None:
             return
-        if player.error:
+        if player.error and not player.blocked:      # an obstacle has its own message
             self.emit("error", player.error)
         self.emit("keys_done", {"ok": player.finished, "error": player.error})
 
@@ -536,7 +525,7 @@ class Rig:
         window = self.slide_window()
         for axis, value in axes.items():
             here = getattr(pose, fields.get(axis, ""), None)
-            if axis not in self._num or here is None or (axis == "slide" and not self.s.slide_follow):
+            if axis not in self._num or here is None or (axis == "slide" and (not self.s.slide_follow or window is None)):
                 continue
             if axis == "slide":
                 rate, lead = value * self.s.slide_cm_s, self.s.num_lead_cm
@@ -693,13 +682,35 @@ class Rig:
         return self._pose().slide_cm
 
     def slide_window(self):
-        if self.s.slide_min is not None and self.s.slide_max is not None:
-            return self.s.slide_min, self.s.slide_max
-        if self._slide_start is None:
-            return None
-        lo = self.s.slide_min if self.s.slide_min is not None else self._slide_start - 5.0
-        hi = self.s.slide_max if self.s.slide_max is not None else self._slide_start + 5.0
-        return lo, hi
+        """The working stretch of the rail: between the two points, when both are set."""
+        return self.span
+
+    def _obstacle(self):
+        if self.blocked:
+            return
+        self.blocked = True
+        self._jog, self._slide_hand = 0, (0, 0.0)
+        logging.info("slider: obstacle at %s cm", self._slide_pos())
+        self.emit("obstacle", OBSTACLE)
+
+    def _push_slide(self, speed: float, now: float) -> float:
+        """A held button: the speed to send, watching that the carriage really moves. The time pushed without
+        moving adds up over separate presses; it starts over when the carriage moves or the direction changes."""
+        pos = self._slide_pos()
+        if not speed or pos is None or self.blocked:
+            return 0.0
+        if abs(speed) < keys.FLOOR:                    # too slow to turn the motor: says nothing about obstacles
+            return speed
+        direction, mark = keys.sign(speed), self._stall
+        if mark is None or mark[0] != direction or abs(pos - mark[1]) >= keys.STALL_DISTANCE:
+            self._stall = [direction, pos, 0.0, now]
+            return speed
+        mark[2] += max(0.0, min(now - mark[3], 0.2))
+        mark[3] = now
+        if mark[2] > keys.STALL_SECONDS:
+            self._obstacle()
+            return 0.0
+        return speed
 
     def _limit_slide(self, speed):
         pos, window = self._slide_pos(), self.slide_window()
@@ -711,18 +722,14 @@ class Rig:
         return speed * min(1.0, max(0.3, room / 6.0))   # slow down near the end
 
     def slide_problem(self) -> str | None:
-        """Why the slider cannot be driven by the tracker, in words, or None. An unknown position or a carriage
-        outside the marked ends stops it without a sound, so it has to be said."""
+        """Why the slider cannot be driven, in words, or None."""
         if self.device is None or "slide" not in self.axes:
             return None
-        pos = self._slide_pos()
-        if pos is None:
+        if self.blocked:
+            return OBSTACLE
+        if self._slide_pos() is None:
             return ("The slider does not report its position, so it is not moved. Check the module and its cable, "
                     "then Scan and Connect again.")
-        window = self.slide_window()
-        if window and not window[0] - 0.5 <= pos <= window[1] + 0.5:
-            return (f"The carriage reads {pos:.1f} cm, outside the marked ends {window[0]:.1f} … {window[1]:.1f}: "
-                    f"mark both ends of the rail again (Slider tab).")
         return None
 
     def _report(self):
@@ -761,7 +768,7 @@ class Rig:
             time.sleep(0.8)
             device.refresh()
         self.device = device
-        self._slide_start = device.status.pose.slide_cm
+        self.span, self.blocked, self._stall = None, False, None
         self._focus_ok, self._focus_last, self._focus_want = False, None, None
         caps = {c.name.lower() for c in device.info.capabilities}
         self.emit("connected", {"name": device.info.name, "axes": sorted(self.axes),
@@ -779,7 +786,7 @@ class Rig:
         self._end_plot()
         device, self.device = self.device, None
         self.axes = set()
-        self._slide_start = None
+        self.span, self.blocked, self._stall = None, False, None
         if device is not None:
             with suppress(Exception):
                 device.move.stop()
@@ -801,6 +808,8 @@ class Rig:
 
     def _slide_to(self, cm):
         self._need("slide")
+        if self.blocked:
+            return
         window = self.slide_window()
         if window:
             cm = max(window[0], min(window[1], cm))

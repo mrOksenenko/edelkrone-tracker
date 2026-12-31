@@ -7,7 +7,7 @@ Safety built in:
   * a stop is always a stop: at the end, when the direction reverses (at least 0.3 s) and at a pause
   * the carriage that does not move, or moves away from the point, ends the run
   * a missing position ends the run
-  * nothing drives outside the rail window (checked before the start and again by the rig)
+  * the points are the only ends: the run goes between positions the carriage has been at
 """
 from __future__ import annotations
 
@@ -51,8 +51,8 @@ def problem(plan: Plan, window: tuple[float, float] | None) -> str:
         return "A loop needs at least two points."
     if not 0.0 < plan.speed <= 1.0:
         return "The speed must be between 0 and 1."
-    if window is None:
-        return "The rail range is unknown: mark both ends of the rail first."
+    if window is None:                       # no limits beyond the points themselves
+        return ""
     lo, hi = window
     for i, p in enumerate(plan.points, 1):
         if not lo <= p <= hi:
@@ -87,6 +87,7 @@ class Player:
         self.done = False
         self.finished = False            # reached the end of the route, as opposed to stopped
         self.error = ""
+        self.blocked = False             # ended because the carriage could not move
         self.phase = "start"            # start | move | hold | done
         self.cmd = 0.0                   # current speed, 0..1
         self._dir = 0
@@ -143,6 +144,7 @@ class Player:
         if self.done:
             return 0.0
         if pos is None:
+            self.blocked = self._first_pos is not None      # lost on the way: it has stopped answering
             return self.fail("The slider position is not known.")
         dt = 0.0 if self._prev_t is None else min(now - self._prev_t, 0.5)
         self._prev_t = now
@@ -180,6 +182,7 @@ class Player:
             if abs(pos - self._still_pos) >= STALL_DISTANCE:
                 self._still_t, self._still_pos = now, pos
             elif now - self._still_t > STALL_SECONDS:
+                self.blocked = True
                 return self.fail("The slider does not move: blocked, or at the end of the rail. Stopped.")
         else:
             self._still_t, self._still_pos = now, pos
