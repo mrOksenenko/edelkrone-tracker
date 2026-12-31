@@ -8,9 +8,18 @@ or between two points while the head goes on following.
 
 **Equipment.** The app drives pan and tilt of an edelkrone head (HeadPLUS, HeadONE, Pan PRO), a slider (or the
 boom of a JibONE V1 or V2) and a Focus/Zoom module. Jib arms with their own pan and tilt (JibPLUS, JibONE V3 and
-V4) and dollies are not moved yet: the app says so when one is connected. Tried on real equipment: HeadPLUS V1 with
+V4) and dollies are not moved yet: the app says so when one is connected. Tried on real equipment: HeadONE, HeadPLUS V1 with
 focus motor and Motor Module V2; other models follow the same edelkrone SDK but have not been tried.
 Any camera and lens: you add your own.
+
+## Download and install
+
+Needs a Mac with Apple Silicon (M1 or newer) and **macOS 26 or later**.
+
+1. Download the zip from [the latest release](https://github.com/mrOksenenko/edelkrone-tracker/releases/latest) and unzip it.
+2. Move **edelkrone Tracker** to Applications and open it. The app is not signed with an Apple certificate, so
+   macOS blocks it the first time: go to System Settings → Privacy & Security and press **Open Anyway**.
+3. Allow camera and Bluetooth access when macOS asks.
 
 ## What the app does
 
@@ -38,7 +47,6 @@ Any camera and lens: you add your own.
 | Path | What it is |
 | --- | --- |
 | `tracker_app/` | The app: window, tracking, rig control, tests, packaging |
-| `*.py`, `*.command` in the root | Earlier terminal prototypes and hardware probes |
 
 ## The laser
 
@@ -206,7 +214,6 @@ Tests use a stand-in rig and touch no hardware:
 
 - The app moves real hardware. Keep the motion path clear; **Space** or **Esc** stops.
 - The slider cannot tell where the rail ends and the hold buttons have no limits: watch the carriage.
-- The root scripts move devices as soon as they run. Read a script before starting it.
 
 ## Author
 
