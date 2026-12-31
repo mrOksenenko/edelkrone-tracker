@@ -437,7 +437,8 @@ class Preview(QWidget):
                           ((event.position().y() - r.y()) / r.height() - fy) / fh)
 
 
-BUILD = 3                   # the number of this build, shown in the header
+BUILD = 4                   # the number of this build, shown in the header
+LASER_SHOWN = False         # so is the laser: no Draw tab and no laser button
 FOLLOW_SHOWN = False        # the slider following the subject is put away for now
 
 
@@ -530,11 +531,15 @@ class Window(QMainWindow):
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(12)
         layout.addWidget(side)
-        self.tabs = theme.Segmented(["Devices", "Tracking", "Motion", "Slider", "Focus", "Draw", "Safety"])
+        draw_name, draw_page = (["Draw"], [self._draw_tab]) if LASER_SHOWN else ([], [])
+        self.tabs = theme.Segmented(["Devices", "Tracking", "Motion", "Slider", "Focus", *draw_name, "Safety"])
         right.addWidget(self.tabs)
         self.pages = QStackedWidget()
         right.addWidget(self.pages, 1)
-        for build in (self._devices_tab, self._tracking_tab, self._motion_tab, self._slider_tab, self._focus_tab, self._draw_tab, self._safety_tab):
+        if not LASER_SHOWN:
+            self._draw_tab()                     # built but in no tab: the messages of the rig still reach it
+        for build in (self._devices_tab, self._tracking_tab, self._motion_tab, self._slider_tab, self._focus_tab,
+                      *draw_page, self._safety_tab):
             area = QScrollArea()
             area.setWidgetResizable(True)
             area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -912,7 +917,8 @@ class Window(QMainWindow):
         self.focus_cards = (self.focus_ring, calibration, follow)
         self.fill_focus_lens()
         self.refresh_focus()
-        return self._page(lens, self.focus_ring, calibration, follow, self.laser_group)
+        laser = [self.laser_group] if LASER_SHOWN else []
+        return self._page(lens, self.focus_ring, calibration, follow, *laser)
 
     # ---- small controls ----------------------------------------------------
 

@@ -1762,6 +1762,21 @@ def test_a_slider_that_cannot_be_driven_says_why():
     assert "does not report its position" in rig.slide_problem()
 
 
+def test_the_laser_is_not_in_the_window():
+    from PySide6.QtWidgets import QApplication, QPushButton
+    import app as ui
+    from engine import lenslib
+    qt = QApplication.instance() or QApplication([])
+    s = Settings()
+    lenslib.ensure(s)
+    w = ui.Window(s, live=False)
+    texts = " | ".join(b.text() for b in w.findChildren(QPushButton)).lower()
+    assert w.pages.count() == 6 and "laser" not in texts, texts
+    w.apply_connected({"name": "HeadPLUS", "axes": ["pan", "tilt"], "modules": [], "focus": True, "laser": True})
+    w.show_tab(5)                                          # Safety moved up into the place of Draw
+    w.close()
+
+
 if __name__ == "__main__":
     failed = 0
     for name, test in list(globals().items()):

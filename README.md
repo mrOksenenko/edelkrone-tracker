@@ -18,7 +18,6 @@ Used with: HeadPLUS V1 (with focus motor), Motor Module V2 slider, iPhone or Son
 | Motion | Presets (Smooth, Normal, Fast), response and smoothness, head model, handheld look, travel limits, numeric follow |
 | Slider | Move the carriage, points A and B, a run once or in a loop, speed, slowing, wait |
 | Focus | Lenses, focus wheel, calibration of a lens, focus that follows the person |
-| Draw | Writing on a wall with the laser |
 | Safety | The part of the phone's picture that the shooting camera records; cameras and lenses |
 
 ## Basic use
@@ -37,13 +36,9 @@ Used with: HeadPLUS V1 (with focus motor), Motor Module V2 slider, iPhone or Son
 | `tracker_app/` | The app: window, tracking, rig control, tests, packaging |
 | `*.py`, `*.command` in the root | Earlier terminal prototypes and hardware probes |
 
-## Writing with the laser
+## The laser
 
-The **Draw** tab turns a letter or a word into a path for the head, so that the range laser writes it
-on a wall while a second camera, on a tripod, takes a long exposure. It needs a device with a laser
-(HeadPLUS). Aim at the middle of the writing, enter the letter height and the distance to the wall,
-run **Rehearse** once (laser off) to measure the time, set the shown exposure, then **Draw with laser**
-and open the shutter when the app says so.
+The laser and the **Draw** tab (writing on a wall) are put away for now (`LASER_SHOWN` in `app.py`).
 
 ## The slider: points A and B
 
@@ -207,5 +202,4 @@ Tests use a stand-in rig and touch no hardware:
 
 - The app moves real hardware. Keep the motion path clear; **Space** or **Esc** stops.
 - The slider cannot tell where the rail ends and the hold buttons have no limits: watch the carriage.
-- The laser button uses an internal SDK command that is not officially supported.
 - The root scripts move devices as soon as they run. Read a script before starting it.
