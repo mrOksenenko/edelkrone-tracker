@@ -14,20 +14,6 @@ from dataclasses import dataclass
 
 FULL_FRAME_DIAGONAL = math.hypot(36.0, 24.0)
 
-# Sensor area used for 16:9 video, mm.
-CUSTOM = "Custom"
-CAMERAS = {
-    "BMPCC": (12.48, 7.02),               # Blackmagic Pocket Cinema Camera, the original
-    "Sony A6300": (23.5, 13.2),           # APS-C, the 16:9 part of the sensor
-}
-CAMERA_CAPTION = {"BMPCC": "BMPCC", "Sony A6300": "Sony", CUSTOM: "Camera"}
-LENSES = {                                # physical focal length, mm
-    "Samyang 16": 16.0,
-    "Sony 16": 16.0,
-    "Sony 30": 30.0,
-    "Sony 50": 50.0,
-}
-
 # Main camera of the phone: focal length in full-frame terms, for a 4:3 picture.
 # The OS does not report the view of a Continuity Camera, so it comes from this table.
 # Models not listed fall back to 26 mm, which most iPhones since the XR have.

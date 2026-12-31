@@ -62,7 +62,7 @@ class Settings:
     focus_drag_rate: float = 30.0        # percent of the ring per second when the marker on the bar is dragged
     focus_max_rate: float = 40.0         # percent per second the target may move at most
     head_model: bool = True              # allow for what the head was already told and has not done yet
-    head_dps: float = 13.0               # deg/s the head turns at full command (measured on the HeadPLUS)
+    head_dps: float = 13.0               # deg/s the head turns at full command (a start; "Learn the head" measures it)
     head_delay: float = 0.5              # s from a command to the head moving, as the picture shows it
     head_lag: float = 0.5                # s the head takes to get up to speed
     numeric_follow: bool = False         # drive the head and the slider with absolute targets, not with the stick
@@ -88,11 +88,11 @@ class Settings:
     zone_on: bool = True
     show_thirds: bool = False            # the rule-of-thirds grid on the preview
     zone_scale: float = 1.0              # the user's correction of the zone's size, 1 = as calculated
-    cam_preset: str = "BMPCC"             # "BMPCC" | "Sony A6300" | "Custom"
-    cam_sensor_w: float = 12.48          # mm, the part of the sensor used for video
-    cam_sensor_h: float = 7.02
-    lens_preset: str = "Samyang 16"       # "Samyang 16" | "Sony 16" | "Sony 30" | "Sony 50" | "Custom"
-    lens_focal: float = 16.0             # mm
+    cam_preset: str = ""                 # these six mirror the chosen camera and lens
+    cam_sensor_w: float = 0.0            # mm, the part of the sensor used for video
+    cam_sensor_h: float = 0.0
+    lens_preset: str = ""
+    lens_focal: float = 0.0              # mm
     lens_adapter: float = 1.0            # focal reducer factor, 0.71 for a Speed Booster
     cameras: list = field(default_factory=list)    # the user's cameras: {name, sensor, w, h}; see engine/lenslib.py
     camera_name: str = ""

@@ -437,7 +437,9 @@ class Preview(QWidget):
                           ((event.position().y() - r.y()) / r.height() - fy) / fh)
 
 
-BUILD = 4                   # the number of this build, shown in the header
+BUILD = 7                   # the number of this build, shown in the header
+AUTHOR = "Kirill Oksenenko"
+CONTACT = "https://github.com/mrOksenenko/edelkrone-tracker/issues"   # questions and feedback
 LASER_SHOWN = False         # so is the laser: no Draw tab and no laser button
 FOLLOW_SHOWN = False        # the slider following the subject is put away for now
 
@@ -477,7 +479,7 @@ class Window(QMainWindow):
         layout.addLayout(left, 1)
         header = QHBoxLayout()
         header.addWidget(theme.label("edelkrone Tracker", "title"))
-        header.addWidget(theme.label(f"Build {BUILD}", "muted"))
+        header.addWidget(theme.label(f"Build {BUILD} · by {AUTHOR}", "muted"))
         header.addStretch(1)
         self.device_badge = theme.label("Not connected", "badge")
         self.state_badge = theme.label("Idle", "badge")
@@ -670,7 +672,12 @@ class Window(QMainWindow):
         camera.row(self.camera_connect, self.camera_disconnect)
         camera.add(theme.button("Refresh camera list", on_click=self.refresh_cameras))
         self.camera_status = camera.add(theme.label("Not connected.", "muted", wrap=True))
-        return self._page(devices, camera)
+        about = theme.Card("About", f"edelkrone Tracker, build {BUILD}. Author: {AUTHOR}.")
+        contact = about.add(theme.label(f'Questions and feedback: <a href="{CONTACT}" '
+                                        f'style="color: #8ab4f8">Issues on GitHub</a>', wrap=True))
+        contact.setOpenExternalLinks(True)
+        contact.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        return self._page(devices, camera, about)
 
     def _tracking_tab(self):
         what = theme.Card("Subject")
@@ -1025,6 +1032,21 @@ class Window(QMainWindow):
         self.update_zone()
         self.refresh_focus()
 
+    @staticmethod
+    def not_driven(info):
+        """A line for equipment that connects but that the app cannot move yet."""
+        parts = " ".join([info["name"], *info["modules"]]).lower()
+        what = [w for w, there in (("the jib arm", any(a.startswith("jib_") for a in info["axes"])),
+                                   ("the dolly", "dolly" in parts)) if there]
+        return f"<br>This app does not move {' and '.join(what)} yet." if what else ""
+
+    def has_lens(self):
+        """A calibration belongs to a lens, so there has to be one."""
+        if lenslib.current_lens(self.s) is None:
+            self.say("Add your lens first (\"Add a lens\").")
+            return False
+        return True
+
     def current_look(self):
         """What the subject looks like now: (size in the picture, the phone's lens position)."""
         size = self.tracker.size_frac if self.tracker.size_ok else None
@@ -1032,6 +1054,8 @@ class Window(QMainWindow):
         return size, lens
 
     def mark_focus(self):
+        if not self.has_lens():
+            return
         size, lens = self.current_look()
         if size is None and lens is None:
             QMessageBox.information(self, "Subject in focus", "Nobody is tracked, and the phone says nothing about "
@@ -1046,6 +1070,8 @@ class Window(QMainWindow):
         self.rig.focus_read("mark")
 
     def focus_end(self, which):
+        if not self.has_lens():
+            return
         logging.info("focus calibration: %s pressed (ring ready: %s)", which, self.rig.focus_ready)
         if not self.rig.focus_ready:
             self.say("Learn the lens first.")
@@ -1067,6 +1093,8 @@ class Window(QMainWindow):
 
     def recalibrate(self):
         """Starts the lens's calibration over: forgets its ends and points and has the motor sweep the ring."""
+        if not self.has_lens():
+            return
         have = lenslib.summary(lenslib.current_lens(self.s))
         if not self.rig.device:
             self.say("Connect the head with the focus motor first.")
@@ -1081,6 +1109,8 @@ class Window(QMainWindow):
             self.rig.focus_setup()
 
     def forget_calibration(self):
+        if not self.has_lens():
+            return
         have = lenslib.summary(lenslib.current_lens(self.s))
         if self.confirm(f"Delete the focus calibration of {self.s.lens_name} ({have})? The lens itself stays."):
             lenslib.clear_calibration(self.s)
@@ -1125,7 +1155,7 @@ class Window(QMainWindow):
                        "rough: add points where the subject is sharp" if len(marks) < 3 else
                        "good" if len(marks) < 4 else "precise")
             state = f"{'Ends marked' if ends else 'Ends not marked'}, {len(marks)} point{'s' if len(marks) != 1 else ''}: {quality}."
-        self.cal_state.setText(f"{s.lens_name}: {state}")
+        self.cal_state.setText(f"{s.lens_name}: {state}" if s.lens_name else "No lens yet: press \"Add a lens\" above.")
         ready = self.rig.focus_ready
         self.lens_state.setText(f"Calibration: {lenslib.summary(lenslib.current_lens(s))}.  " +
                                 ("The motor knows the ring." if ready else
@@ -1384,6 +1414,8 @@ class Window(QMainWindow):
         self.rig.stop()
 
     def focus_setup(self):
+        if not self.has_lens():
+            return
         logging.info("focus calibration: learn the ring pressed")
         if self.confirm("The motor will sweep the lens from end to end (10–25 seconds), even if the unit already "
                         "knows a lens. Keep hands off the ring. Start?"):
@@ -1548,7 +1580,7 @@ class Window(QMainWindow):
         axes = info["axes"] if info else []
         if info:
             modules = ", ".join(info["modules"]) or "no modules"
-            self.group_label.setText(f"<b>{info['name']}</b> · {modules}<br>Axes: {', '.join(axes)}")
+            self.group_label.setText(f"<b>{info['name']}</b> · {modules}<br>Axes: {', '.join(axes)}{self.not_driven(info)}")
             self.badge(self.device_badge, info["name"] + (" + slider" if "slide" in axes else ""), theme.GREEN)
         else:
             self.group_label.setText("Nothing is connected.")

@@ -15,3 +15,8 @@ builds/
 *.jpg
 *.jpeg
 *.png
+
+# early experiments and data of one person's equipment: kept on disk, not published
+/*.py
+/*.command
+/slider_limits.json

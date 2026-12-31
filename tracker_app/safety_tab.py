@@ -221,6 +221,9 @@ class SafetyTab(QWidget):
 
     def edit_camera(self):
         old = self.s.camera_name
+        if not old:
+            self.add_camera()
+            return
         dialog = AddCameraDialog(self.w, lenslib.current_camera(self.s))
         if dialog.exec():
             lenslib.edit_camera(self.s, old, *dialog.values())
@@ -231,8 +234,7 @@ class SafetyTab(QWidget):
 
     def delete_camera(self):
         name = self.s.camera_name
-        if len(self.s.cameras) <= 1:
-            QMessageBox.information(self.w, "Delete the camera", "The last camera cannot be deleted.")
+        if not name:
             return
         if QMessageBox.question(self.w, "Delete the camera", f"Delete the camera \"{name}\"?") == QMessageBox.Yes:
             lenslib.delete_camera(self.s, name)
@@ -250,6 +252,9 @@ class SafetyTab(QWidget):
 
     def edit_lens(self):
         old = self.s.lens_name
+        if not old:
+            self.add_lens()
+            return
         dialog = AddLensDialog(self.w, lenslib.current_lens(self.s))
         if dialog.exec():
             lenslib.edit_lens(self.s, old, *dialog.values())
@@ -258,8 +263,7 @@ class SafetyTab(QWidget):
 
     def delete_lens(self):
         name = self.s.lens_name
-        if len(self.s.lenses) <= 1:
-            QMessageBox.information(self.w, "Delete the lens", "The last lens cannot be deleted.")
+        if not name:
             return
         have = lenslib.summary(lenslib.current_lens(self.s))
         if QMessageBox.question(self.w, "Delete the lens", f"Delete the lens \"{name}\" with its focus calibration "
@@ -328,7 +332,7 @@ class SafetyTab(QWidget):
                                 f"Like {lens.equivalent:.0f} mm on full frame. Diagonal angle {lens.d_fov:.1f}°. "
                                 f"Crop factor by the sensor's diagonal; by its width it is {lens.crop_by_width:.2f}×.")
         else:
-            self.result.setText("Enter the sensor and the focal length.")
+            self.result.setText("Add your camera and lens: the zone is drawn from them.")
             self.detail.setText("")
         text, phone_h = self.phone_view(model, connected)
         self.phone_text.setText(text)

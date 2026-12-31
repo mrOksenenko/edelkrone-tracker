@@ -6,7 +6,11 @@ A macOS app that keeps a person in frame with edelkrone motion gear. The camera 
 finds the person, face or chosen object in its picture, and the head follows. A slider can be driven by hand
 or between two points while the head goes on following.
 
-Used with: HeadPLUS V1 (with focus motor), Motor Module V2 slider, iPhone or Sony a6300 as the camera.
+**Equipment.** The app drives pan and tilt of an edelkrone head (HeadPLUS, HeadONE, Pan PRO), a slider (or the
+boom of a JibONE V1 or V2) and a Focus/Zoom module. Jib arms with their own pan and tilt (JibPLUS, JibONE V3 and
+V4) and dollies are not moved yet: the app says so when one is connected. Tried on real equipment: HeadPLUS V1 with
+focus motor and Motor Module V2; other models follow the same edelkrone SDK but have not been tried.
+Any camera and lens: you add your own.
 
 ## What the app does
 
@@ -80,7 +84,7 @@ over the preview. Under **Camera** there are two drop-down lists, one for the ca
 each with *Add* and *Delete*. A camera is a name and a sensor (Micro 4/3, Super 35, APS-C, Full frame or
 your own size); a lens is a name and the focal length written on it (and an adapter factor, 1 if there is
 none, 0.71 for a Speed Booster). From them the app shows the angle of view, crop factor and full-frame
-equivalent. The lists start with BMPCC, Sony A6300 and the four lenses that were there before, and are kept
+equivalent. The lists start empty: add your camera and your lenses; they are kept on your Mac
 between runs. The phone's own angle comes from its model id (macOS does not report it for a phone used as
 a camera), or you can type it. Shift the zone to correct for the camera sitting beside the phone.
 
@@ -203,3 +207,7 @@ Tests use a stand-in rig and touch no hardware:
 - The app moves real hardware. Keep the motion path clear; **Space** or **Esc** stops.
 - The slider cannot tell where the rail ends and the hold buttons have no limits: watch the carriage.
 - The root scripts move devices as soon as they run. Read a script before starting it.
+
+## Author
+
+Kirill Oksenenko. Questions and feedback: [Issues](https://github.com/mrOksenenko/edelkrone-tracker/issues).

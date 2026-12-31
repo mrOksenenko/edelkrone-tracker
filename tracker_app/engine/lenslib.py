@@ -20,18 +20,6 @@ SENSORS = {
 }
 CUSTOM_SENSOR = "Other size"
 
-DEFAULT_CAMERAS = [
-    {"name": "BMPCC", "sensor": CUSTOM_SENSOR, "w": 12.48, "h": 7.02},      # the original Pocket Cinema Camera
-    {"name": "Sony A6300", "sensor": "APS-C", "w": 23.5, "h": 13.2},
-]
-DEFAULT_LENSES = [
-    {"name": "Samyang 16", "focal": 16.0},
-    {"name": "Sony 16", "focal": 16.0},
-    {"name": "Sony 30", "focal": 30.0},
-    {"name": "Sony 50", "focal": 50.0},
-]
-
-
 def _calibration():
     return {"marks": [], "macro": None, "inf": None}
 
@@ -43,65 +31,53 @@ def _fresh(lens: dict) -> dict:
 
 
 def ensure(s) -> None:
-    """Makes the lists and the choices valid; carries an old settings file over to the lists."""
-    if not s.cameras:
-        s.cameras = copy.deepcopy(DEFAULT_CAMERAS)
-        old = getattr(s, "cam_preset", "")
-        match = [c for c in s.cameras if c["name"] == old and (c["w"], c["h"]) == (round(s.cam_sensor_w, 2), round(s.cam_sensor_h, 2))]
-        if not match and getattr(s, "cam_sensor_w", 0) > 0:             # a hand-made size in an old file
-            s.cameras.append({"name": "My camera", "sensor": CUSTOM_SENSOR,
-                              "w": s.cam_sensor_w, "h": s.cam_sensor_h})
-            match = [s.cameras[-1]]
-        s.camera_name = (match or s.cameras)[0]["name"]
-    first_time = not s.lenses
-    if first_time:
-        s.lenses = copy.deepcopy(DEFAULT_LENSES)
-        old = getattr(s, "lens_preset", "")
-        match = [x for x in s.lenses if x["name"] == old and x["focal"] == s.lens_focal and s.lens_adapter == 1.0]
-        if not match and getattr(s, "lens_focal", 0) > 0:
-            s.lenses.append({"name": "My lens", "focal": s.lens_focal, "adapter": s.lens_adapter})
-            match = [s.lenses[-1]]
-        s.lens_name = (match or s.lenses)[0]["name"]
+    """Makes the lists and the choices valid. The lists start empty: everyone adds their own gear. An older
+    settings file that had one camera and lens written as plain fields is carried over to the lists."""
+    if not s.cameras and s.cam_sensor_w > 0 and s.cam_sensor_h > 0:
+        s.cameras = [{"name": s.cam_preset or "My camera", "sensor": CUSTOM_SENSOR,
+                      "w": s.cam_sensor_w, "h": s.cam_sensor_h}]
+    carried = not s.lenses and s.lens_focal > 0
+    if carried:
+        s.lenses = [{"name": s.lens_preset or "My lens", "focal": s.lens_focal, "adapter": s.lens_adapter,
+                     "focus": {"marks": copy.deepcopy(s.focus_marks), "macro": s.focus_macro_pct,
+                               "inf": s.focus_inf_pct}}]
     for lens in s.lenses:
         _fresh(lens)
-    if first_time:                                   # what was marked before the lists belongs to the lens in use
-        lens = current_lens(s)
-        lens["focus"] = {"marks": copy.deepcopy(s.focus_marks), "macro": s.focus_macro_pct, "inf": s.focus_inf_pct}
     if s.camera_name not in [c["name"] for c in s.cameras]:
-        s.camera_name = s.cameras[0]["name"]
+        s.camera_name = s.cameras[0]["name"] if s.cameras else ""
     if s.lens_name not in [x["name"] for x in s.lenses]:
-        s.lens_name = s.lenses[0]["name"]
+        s.lens_name = s.lenses[0]["name"] if s.lenses else ""
     apply_camera(s)
-    apply_lens(s, load_calibration=first_time is False)
+    apply_lens(s)
 
 
-def current_camera(s) -> dict:
-    return next(c for c in s.cameras if c["name"] == s.camera_name)
+def current_camera(s) -> dict | None:
+    return next((c for c in s.cameras if c["name"] == s.camera_name), None)
 
 
-def current_lens(s) -> dict:
-    return next(x for x in s.lenses if x["name"] == s.lens_name)
+def current_lens(s) -> dict | None:
+    return next((x for x in s.lenses if x["name"] == s.lens_name), None)
 
 
 def apply_camera(s) -> None:
     cam = current_camera(s)
-    s.cam_sensor_w, s.cam_sensor_h = cam["w"], cam["h"]
-    s.cam_preset = cam["name"]
+    s.cam_sensor_w, s.cam_sensor_h = (cam["w"], cam["h"]) if cam else (0.0, 0.0)
+    s.cam_preset = cam["name"] if cam else ""
 
 
 def apply_lens(s, load_calibration: bool = True) -> None:
     lens = current_lens(s)
-    s.lens_focal, s.lens_adapter = lens["focal"], lens.get("adapter", 1.0)
-    s.lens_preset = lens["name"]
+    s.lens_focal, s.lens_adapter = (lens["focal"], lens.get("adapter", 1.0)) if lens else (0.0, 1.0)
+    s.lens_preset = lens["name"] if lens else ""
     if load_calibration:
-        cal = lens["focus"]
+        cal = lens["focus"] if lens else _calibration()
         s.focus_marks = copy.deepcopy(cal["marks"])
         s.focus_macro_pct, s.focus_inf_pct = cal["macro"], cal["inf"]
 
 
 def store_calibration(s) -> None:
     """Copies the working calibration into the chosen lens."""
-    lens = current_lens(s) if s.lenses and s.lens_name in [x["name"] for x in s.lenses] else None
+    lens = current_lens(s)
     if lens is not None:
         lens["focus"] = {"marks": copy.deepcopy(s.focus_marks), "macro": s.focus_macro_pct, "inf": s.focus_inf_pct}
 
@@ -148,11 +124,11 @@ def edit_camera(s, old: str, name: str, sensor: str, w: float | None = None, h: 
 
 
 def delete_camera(s, name: str) -> bool:
-    if len(s.cameras) <= 1:
+    if name not in [c["name"] for c in s.cameras]:
         return False
     s.cameras = [c for c in s.cameras if c["name"] != name]
     if s.camera_name == name:
-        choose_camera(s, s.cameras[0]["name"])
+        choose_camera(s, s.cameras[0]["name"] if s.cameras else "")
     return True
 
 
@@ -176,12 +152,12 @@ def edit_lens(s, old: str, name: str, focal: float, adapter: float = 1.0) -> dic
 
 
 def delete_lens(s, name: str) -> bool:
-    if len(s.lenses) <= 1:
+    if name not in [x["name"] for x in s.lenses]:
         return False
     was = s.lens_name == name
     s.lenses = [x for x in s.lenses if x["name"] != name]
     if was:
-        s.lens_name = s.lenses[0]["name"]
+        s.lens_name = s.lenses[0]["name"] if s.lenses else ""
         apply_lens(s)
     return True
 
@@ -214,6 +190,8 @@ def calibration_of(lens: dict) -> dict:
 
 
 def summary(lens: dict) -> str:
+    if lens is None:
+        return "no lens"
     cal = calibration_of(lens)
     ends = [f"{name} {cal[key]:.0f} %" for name, key in (("macro", "macro"), ("infinity", "inf")) if cal[key] is not None]
     marks = len(cal["marks"])

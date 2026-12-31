@@ -675,8 +675,21 @@ def test_slider_buttons_beat_keypoints_and_keep_the_head_going():
 
 # ---- field of view and the safety zone ---------------------------------------------------
 
+def gear(s):
+    """Sample cameras and lenses for the tests: the app itself starts with none."""
+    from engine import lenslib
+    lenslib.ensure(s)
+    for name, w, h in (("Pocket", 12.48, 7.02), ("Mirrorless", 23.5, 13.2)):
+        lenslib.add_camera(s, name, "Other size", w, h)
+    for name, focal in (("Wide", 16.0), ("Also wide", 16.0), ("Normal", 30.0), ("Long", 50.0)):
+        lenslib.add_lens(s, name, focal)
+    lenslib.choose_camera(s, "Pocket")
+    lenslib.choose_lens(s, "Wide")
+    return s
+
+
 def test_bmpcc_with_a_16mm_lens():
-    lens = optics.Lens(*optics.CAMERAS["BMPCC"], optics.LENSES["Samyang 16"])
+    lens = optics.Lens(12.48, 7.02, 16.0)
     assert abs(lens.h_fov - 42.6) < 0.2 and abs(lens.v_fov - 24.7) < 0.2
     assert abs(lens.crop - 3.02) < 0.02 and abs(lens.crop_by_width - 2.88) < 0.01
     assert abs(lens.equivalent - 48.3) < 0.3
@@ -700,9 +713,7 @@ def test_zone_is_a_smaller_rectangle_of_the_same_shape():
 
 
 def test_the_camera_and_lens_list_and_the_users_correction():
-    assert set(optics.CAMERAS) == {"BMPCC", "Sony A6300"} and optics.LENSES == {
-        "Samyang 16": 16.0, "Sony 16": 16.0, "Sony 30": 30.0, "Sony 50": 50.0}
-    sony = optics.Lens(*optics.CAMERAS["Sony A6300"], 30.0)
+    sony = optics.Lens(23.5, 13.2, 30.0)
     assert abs(sony.crop - 1.6) < 0.02 and abs(sony.equivalent - 48.2) < 0.5 and 42.5 < sony.h_fov < 43.5
     phone = optics.phone_h_fov(28.0)
     plain = optics.zone(sony, phone, 16 / 9)
@@ -1246,41 +1257,40 @@ def test_with_numeric_follow_the_focus_does_not_wait_for_the_head():
 
 # ---- cameras, lenses and the calibration of each lens ----------------------------------------
 
-def test_cameras_and_lenses_start_with_the_present_ones_and_can_be_added_and_deleted():
+def test_a_new_person_starts_with_no_gear_and_adds_their_own():
     from engine import lenslib
     s = Settings()
     lenslib.ensure(s)
-    assert [c["name"] for c in s.cameras] == ["BMPCC", "Sony A6300"] and s.camera_name == "BMPCC"
-    assert [x["name"] for x in s.lenses] == ["Samyang 16", "Sony 16", "Sony 30", "Sony 50"]
-    assert (s.cam_sensor_w, s.cam_sensor_h, s.lens_focal) == (12.48, 7.02, 16.0)
+    assert s.cameras == [] and s.lenses == [] and s.camera_name == s.lens_name == ""
+    assert s.cam_sensor_w == s.lens_focal == 0.0 and lenslib.current_lens(s) is None
+    lenslib.store_calibration(s)                             # with no lens there is nowhere to keep one: no error
     lenslib.add_camera(s, "Lumix", "Micro 4/3")
     assert s.camera_name == "Lumix" and (s.cam_sensor_w, s.cam_sensor_h) == lenslib.SENSORS["Micro 4/3"]
     lenslib.add_camera(s, "Lumix", "Other size", 20.0, 11.0)             # the same name gets a number
     assert s.camera_name == "Lumix (2)" and s.cam_sensor_w == 20.0
-    assert lenslib.delete_camera(s, "Lumix (2)") and s.camera_name == "BMPCC"
     lenslib.add_lens(s, "Zeiss 85", 85.0, 0.71)
     assert s.lens_name == "Zeiss 85" and s.lens_focal == 85.0 and s.lens_adapter == 0.71
-    assert lenslib.delete_lens(s, "Zeiss 85") and s.lens_name == "Samyang 16" and s.lens_focal == 16.0
-    one = Settings(cameras=[{"name": "A", "sensor": "APS-C", "w": 23.5, "h": 13.2}], camera_name="A")
-    assert not lenslib.delete_camera(one, "A"), "the last camera stays"
+    assert lenslib.delete_lens(s, "Zeiss 85") and s.lens_name == "" and s.lens_focal == 0.0
+    assert lenslib.delete_camera(s, "Lumix (2)") and s.camera_name == "Lumix"
+    assert lenslib.delete_camera(s, "Lumix") and s.camera_name == "" and s.cam_sensor_w == 0.0
 
 
 def test_each_lens_keeps_its_own_focus_calibration():
     from engine import lenslib
     s = Settings()
-    lenslib.ensure(s)
+    gear(s)
     s.focus_macro_pct, s.focus_inf_pct, s.focus_marks = 5.0, 95.0, [{"percent": 40.0, "size": 0.3}]
-    lenslib.choose_lens(s, "Sony 50")                       # a lens never calibrated is empty
+    lenslib.choose_lens(s, "Long")                       # a lens never calibrated is empty
     assert s.focus_macro_pct is None and s.focus_marks == []
     s.focus_macro_pct, s.focus_inf_pct, s.focus_marks = 12.0, 80.0, [{"percent": 33.0, "size": 0.2}, {"percent": 50.0, "size": 0.1}]
-    lenslib.choose_lens(s, "Samyang 16")                    # and the first one has what it had
+    lenslib.choose_lens(s, "Wide")                    # and the first one has what it had
     assert (s.focus_macro_pct, s.focus_inf_pct, len(s.focus_marks)) == (5.0, 95.0, 1)
-    lenslib.choose_lens(s, "Sony 50")
+    lenslib.choose_lens(s, "Long")
     assert (s.focus_macro_pct, len(s.focus_marks)) == (12.0, 2)
     lenslib.clear_calibration(s)
-    lenslib.choose_lens(s, "Samyang 16")
+    lenslib.choose_lens(s, "Wide")
     assert s.focus_macro_pct == 5.0, "deleting one calibration leaves the others"
-    lenslib.choose_lens(s, "Sony 50")
+    lenslib.choose_lens(s, "Long")
     assert s.focus_macro_pct is None and s.focus_marks == []
 
 
@@ -1291,22 +1301,23 @@ def test_the_lists_and_calibrations_survive_a_restart_and_an_old_file_is_carried
     with TemporaryDirectory() as d:
         path = Path(d) / "s.json"
         s = Settings.load(path)
+        gear(s)
         lenslib.add_lens(s, "Zeiss 85", 85.0)
         s.focus_macro_pct, s.focus_inf_pct = 7.0, 77.0
         s.save(path)
         back = Settings.load(path)
         assert back.lens_name == "Zeiss 85" and back.focus_macro_pct == 7.0 and back.focus_inf_pct == 77.0
-        lenslib.choose_lens(back, "Sony 30")
+        lenslib.choose_lens(back, "Normal")
         assert back.focus_macro_pct is None
-        old = {"cam_preset": "Sony A6300", "cam_sensor_w": 23.5, "cam_sensor_h": 13.2, "lens_preset": "Sony 50",
+        old = {"cam_preset": "Mirrorless", "cam_sensor_w": 23.5, "cam_sensor_h": 13.2, "lens_preset": "Long",
                "lens_focal": 50.0, "focus_macro_pct": 9.0, "focus_inf_pct": 60.0, "focus_source": "lens",
                "focus_marks": [{"percent": 30.0, "size": 0.25}]}
         path.write_text(json.dumps(old))
         carried = Settings.load(path)
-        assert carried.camera_name == "Sony A6300" and carried.lens_name == "Sony 50"
+        assert carried.camera_name == "Mirrorless" and carried.lens_name == "Long"
         assert carried.focus_macro_pct == 9.0 and len(carried.focus_marks) == 1, "what was learned goes to the lens in use"
         assert carried.focus_source == "size", "the phone's own focus is not used"
-        lenslib.choose_lens(carried, "Sony 16")
+        lenslib.choose_lens(carried, "Also wide")
         assert carried.focus_macro_pct is None
         odd = {"cam_sensor_w": 10.0, "cam_sensor_h": 5.0, "lens_focal": 21.0}      # numbers that match no preset
         path.write_text(json.dumps(odd))
@@ -1359,18 +1370,18 @@ def test_the_dial_turns_with_the_pointer_and_stays_in_its_range():
 def test_saved_cameras_and_lenses_can_be_edited_and_the_lens_keeps_its_calibration():
     from engine import lenslib
     s = Settings()
-    lenslib.ensure(s)
-    lenslib.choose_lens(s, "Sony 30")
+    gear(s)
+    lenslib.choose_lens(s, "Normal")
     s.focus_macro_pct, s.focus_inf_pct = 6.0, 88.0
-    lenslib.edit_lens(s, "Sony 30", "Sigma 30 f1.4", 30.0, 0.71)
+    lenslib.edit_lens(s, "Normal", "Sigma 30 f1.4", 30.0, 0.71)
     assert s.lens_name == "Sigma 30 f1.4" and s.lens_adapter == 0.71 and s.focus_macro_pct == 6.0
-    lenslib.choose_lens(s, "Sony 16")
+    lenslib.choose_lens(s, "Also wide")
     lenslib.choose_lens(s, "Sigma 30 f1.4")
     assert (s.focus_macro_pct, s.focus_inf_pct) == (6.0, 88.0), "renaming does not lose the calibration"
-    lenslib.edit_lens(s, "Sony 50", "Sony 16", 55.0)                 # a name already taken gets a number
-    assert "Sony 16 (2)" in [x["name"] for x in s.lenses]
-    lenslib.edit_camera(s, "Sony A6300", "A6300 Super 35 mode", "Super 35")
-    assert [c["name"] for c in s.cameras][1] == "A6300 Super 35 mode" and s.camera_name == "BMPCC"
+    lenslib.edit_lens(s, "Long", "Also wide", 55.0)                 # a name already taken gets a number
+    assert "Also wide (2)" in [x["name"] for x in s.lenses]
+    lenslib.edit_camera(s, "Mirrorless", "A6300 Super 35 mode", "Super 35")
+    assert [c["name"] for c in s.cameras][1] == "A6300 Super 35 mode" and s.camera_name == "Pocket"
     lenslib.choose_camera(s, "A6300 Super 35 mode")
     assert (s.cam_sensor_w, s.cam_sensor_h) == lenslib.SENSORS["Super 35"]
     lenslib.edit_camera(s, "A6300 Super 35 mode", "A6300", "Other size", 20.0, 11.0)
@@ -1542,6 +1553,28 @@ def test_marking_one_end_of_the_ring_sets_the_other_to_the_opposite_stop():
     assert lenslib.set_end(s2, "macro", 2.0) == (2.0, 100.0), "macro moved to the other side: infinity follows"
 
 
+def test_the_window_works_with_no_gear_at_all():
+    from PySide6.QtWidgets import QApplication
+    import theme, app as app_module
+    from engine import lenslib
+    qt = QApplication.instance() or QApplication([])
+    theme.apply(qt)
+    s = Settings()
+    lenslib.ensure(s)
+    w = app_module.Window(s)
+    w.update_zone()
+    w.refresh_focus()
+    for press in (w.mark_focus, lambda: w.focus_end("macro"), w.recalibrate, w.forget_calibration):
+        press()
+    assert s.lenses == [] and s.focus_marks == [] and s.focus_macro_pct is None
+    assert "Add your camera and lens" in w.safety_tab.result.text()
+    said = w.not_driven
+    assert said({"name": "HeadPLUS V3", "modules": ["SliderPLUS V6"], "axes": ["pan", "slide", "tilt"]}) == ""
+    assert "jib arm" in said({"name": "HeadPLUS V3", "modules": ["JibPLUS"], "axes": ["jib_pan", "pan"]})
+    assert "dolly" in said({"name": "Dolly GO", "modules": [], "axes": []})
+    w.close()
+
+
 def test_the_focus_tab_shows_the_ends_and_recalibrating_starts_over():
     from types import SimpleNamespace as N
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -1551,7 +1584,7 @@ def test_the_focus_tab_shows_the_ends_and_recalibrating_starts_over():
     theme.apply(qt)
     QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
     s = Settings()
-    lenslib.ensure(s)
+    gear(s)
     s.focus_marks = [{"percent": 40.0, "size": 0.2, "lens": None, "distance": None}]
     w = app_module.Window(s)
     w.rig._focus_ok = True
@@ -1726,7 +1759,7 @@ def test_the_handheld_sway_stays_small_comes_back_and_only_moves_an_armed_head()
 
 
 def test_the_ring_the_head_kept_is_used_without_a_sweep_and_only_for_the_swept_lens():
-    s = Settings(lens_name="Samyang 16", focus_learned_lens="Samyang 16")
+    s = Settings(lens_name="Wide", focus_learned_lens="Wide")
     rig, device = rig_with(s)
     rig._focus_fitted = True
     answers = [RuntimeError("no state yet"), 42.0]
@@ -1745,10 +1778,10 @@ def test_the_ring_the_head_kept_is_used_without_a_sweep_and_only_for_the_swept_l
     rig._check_ring(11.0)                                               # too soon
     rig._check_ring(13.0)
     assert rig._focus_ok and rig._focus_last == 42.0
-    s.lens_name = "Sony 50"
+    s.lens_name = "Long"
     rig.lens_changed()
     assert not rig._focus_ok, "another lens: its ends are not these"
-    s.lens_name = "Samyang 16"
+    s.lens_name = "Wide"
     answers.append(40.0)
     rig.lens_changed()
     rig._check_ring(20.0)

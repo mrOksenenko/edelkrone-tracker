@@ -19,7 +19,8 @@ app = BUNDLE(coll, name="edelkrone Tracker.app", bundle_identifier="local.edelkr
                  "NSBluetoothAlwaysUsageDescription": "Bluetooth is used to control the edelkrone equipment.",
                  "NSCameraUseContinuityCameraDeviceType": True,
                  "NSHighResolutionCapable": True,
-                 "CFBundleShortVersionString": "сборка 4",
-                 "CFBundleVersion": "4",
+                 "CFBundleShortVersionString": "сборка 7",
+                 "CFBundleVersion": "7",
+                 "NSHumanReadableCopyright": "Kirill Oksenenko",
                  "LSMinimumSystemVersion": "13.0",
              })
